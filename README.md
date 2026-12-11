@@ -3,6 +3,8 @@
 Bot Telegram untuk mengunduh video. Kirim link video, bot mengunduhnya
 lalu mengirim videonya kembali ke chat.
 
+Lisensi: GPL-3.0 (lihat `LICENSE`).
+
 Didukung:
 
 - YouTube (termasuk Shorts)
