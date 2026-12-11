@@ -19,6 +19,17 @@ Didukung:
    Otomatis, atau MP3 (audio saja). Bot mengunduh sesuai pilihan
    lalu mengirim hasilnya.
 
+## Balasan otomatis (Arkael AI) & grup
+
+- Di chat pribadi, bot menjawab pertanyaan apa pun (soal pembayaran,
+  kuota, cara pakai) lewat Arkael AI — tanpa kunci, memakai kuota
+  gratis Arkael AI. AI tidak pernah mengklaim pembayaran disetujui;
+  aktivasi tetap oleh admin setelah bukti dicek.
+- Di grup, bot menjawab kalau di-tag (`@namabot ...`) dan bisa
+  mengunduh link video yang dikirim di grup. Supaya bot melihat link
+  di grup tanpa harus di-tag, matikan privacy mode di @BotFather
+  (`/setprivacy` → Disable).
+
 ## Kuota gratis & Unlimited
 
 - User biasa gratis **5 unduhan per hari** (reset 00:00 WIB).
@@ -83,7 +94,9 @@ Salin `.env.example` ke `.env` lalu isi:
 | `PACKAGES` | Paket Unlimited `hari:harga`, dipisah koma | `1:10000,3:20000,7:35000,14:45000,30:50000` |
 | `QRIS_SHOPEEPAY` | Gambar QRIS ShopeePay | `qris-shopeepay.jpg` |
 | `QRIS_GOPAY` | Gambar QRIS GoPay | `qris-gopay.jpg` |
-| `GEMINI_API_KEY` | Kunci Gemini API untuk balasan AI bot (segera) | (kosong) |
+| `ARKAEL_AI_URL` | Endpoint Arkael AI (OpenAI-compatible) | `https://arkaelcliper.us.ci/v1/chat/completions` |
+| `ARKAEL_AI_MODEL` | Model Arkael AI untuk balasan | `arkael-ai` |
+| `ARKAEL_API_KEY` | Kunci API Arkael AI (opsional, kosong = gratis) | (kosong) |
 
 Data kuota, unlimited, token, dan pembayaran tersimpan di
 `data/usage.json` (tidak di-commit).

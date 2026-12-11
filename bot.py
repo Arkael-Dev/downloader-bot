@@ -24,6 +24,7 @@ import shutil
 import string
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -111,6 +112,15 @@ def _parse_packages(raw: str) -> list[tuple[int, int]]:
 PACKAGES = _parse_packages(
     os.environ.get("PACKAGES", "1:10000,3:20000,7:35000,14:45000,30:50000")
 )
+
+# Arkael AI untuk balasan otomatis (OpenAI-compatible, gratis tanpa kunci)
+ARKAEL_AI_URL = os.environ.get(
+    "ARKAEL_AI_URL", "https://arkaelcliper.us.ci/v1/chat/completions"
+).strip()
+ARKAEL_AI_MODEL = os.environ.get("ARKAEL_AI_MODEL", "arkael-ai").strip()
+ARKAEL_API_KEY = os.environ.get("ARKAEL_API_KEY", "").strip()
+AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "300"))
+AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
 
 HELP_TEXT = (
     "Kirim link video, saya unduhkan.\n\n"
@@ -250,6 +260,96 @@ _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 def _new_token_code() -> str:
     return "DL-" + "".join(secrets.choice(_CODE_ALPHABET) for _ in range(6))
+
+
+# ---------------------------------------------------------------- balasan AI (Arkael AI)
+def _ai_system_prompt() -> str:
+    packages = ", ".join(f"{d} hari {_rupiah(a)}" for d, a in PACKAGES)
+    return (
+        "Kamu adalah asisten bot Telegram Arkael Downloader Bot. "
+        "Tugasmu membantu user mengunduh video dan menjawab pertanyaan seputar bot ini, "
+        "dalam bahasa Indonesia yang singkat, ramah, dan natural.\n\n"
+        "Fakta tentang bot ini:\n"
+        "- User mengirim link video (YouTube, TikTok, Instagram, Facebook, X), lalu memilih kualitas 360p/720p/1080p/Otomatis/MP3, bot mengunduh dan mengirim hasilnya.\n"
+        f"- Gratis {FREE_DAILY_LIMIT} unduhan per hari (reset 00:00 WIB).\n"
+        f"- Paket Unlimited (download tanpa batas kuota harian): {packages}.\n"
+        "- Cara beli: tekan Beli Unlimited di /start, pilih paket, bayar lewat QRIS ShopeePay atau GoPay, lalu kirim foto bukti transfer di chat. Admin mengecek dan mengaktifkan unlimited.\n"
+        "- Token unlimited juga bisa ditukar dengan perintah /redeem KODE.\n"
+        "- Batas kirim video bot Telegram 50 MB; video 1080p yang panjang biasanya melebihi batas, sarankan 720p/360p.\n\n"
+        "Aturan:\n"
+        "- Jangan pernah mengklaim pembayaran sudah disetujui atau unlimited sudah aktif — aktivasi hanya dilakukan admin setelah bukti dicek.\n"
+        "- Jangan mengubah harga atau membuat janji di luar fakta di atas.\n"
+        "- Kalau user bertanya di luar topik bot, jawab singkat saja."
+    )
+
+
+def _ai_chat(messages: list[dict]) -> str | None:
+    """Tanya Arkael AI (OpenAI-compatible). Kembalikan teks balasan atau None bila gagal."""
+    body = json.dumps({
+        "model": ARKAEL_AI_MODEL,
+        "messages": messages,
+        "max_tokens": AI_MAX_TOKENS,
+        "temperature": 0.7,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        ARKAEL_AI_URL,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    if ARKAEL_API_KEY:
+        req.add_header("Authorization", f"Bearer {ARKAEL_API_KEY}")
+    try:
+        with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        return content.strip() if isinstance(content, str) and content.strip() else None
+    except Exception:
+        log.exception("Arkael AI gagal")
+        return None
+
+
+def _mentioned(msg, bot) -> tuple[bool, str]:
+    """Kembalikan (bot disebut?, teks tanpa mention bot)."""
+    username = (getattr(bot, "username", "") or "").lower()
+    bot_id = getattr(bot, "id", None)
+    text = msg.text or ""
+    found = False
+    for e in msg.entities or []:
+        if e.type == "mention":
+            mention = text[e.offset:e.offset + e.length].lower()
+            if username and mention == f"@{username}":
+                found = True
+        elif e.type == "text_mention" and bot_id and getattr(e, "user", None) and e.user.id == bot_id:
+            found = True
+    if not found:
+        return False, text
+    if username:
+        text = re.sub(r"@" + re.escape(username), "", text, flags=re.IGNORECASE)
+    return True, text.strip()
+
+
+async def _ai_answer(msg, question: str) -> None:
+    await msg.chat.send_action(ChatAction.TYPING)
+    messages = [
+        {"role": "system", "content": _ai_system_prompt()},
+        {"role": "user", "content": question},
+    ]
+    reply = await asyncio.to_thread(_ai_chat, messages)
+    if reply:
+        await msg.reply_text(reply)
+    else:
+        await msg.reply_text(
+            "Maaf, saya sedang tidak bisa menjawab. Coba lagi nanti, "
+            "atau kirim link video untuk diunduh."
+        )
 
 
 def _cleanup_stale_downloads() -> None:
@@ -700,45 +800,55 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     msg = update.message
     if msg is None or not msg.text:
         return
+    is_group = msg.chat.type in ("group", "supergroup")
     url = find_url(msg.text)
-    if url is None:
+    mentioned, clean_text = _mentioned(msg, context.bot)
+    if url is not None:
+        if not is_supported(url):
+            await msg.reply_text(
+                "Link itu belum didukung. Yang didukung: YouTube, TikTok, "
+                "Instagram, Facebook, X."
+            )
+            return
+        if _quota_left(msg.from_user.id) <= 0:
+            await msg.reply_text(
+                f"Kuota gratis kamu hari ini habis ({FREE_DAILY_LIMIT} unduhan/hari).\n"
+                "Beli Unlimited di /start, atau coba lagi besok (reset 00:00 WIB)."
+            )
+            return
+        dl_id = secrets.token_hex(4)
+        _prune_pending_dl()
+        _PENDING_DL[dl_id] = {
+            "url": url,
+            "chat_id": msg.chat_id,
+            "user_id": msg.from_user.id,
+            "ts": time.monotonic(),
+        }
+        host = urlparse(url).netloc
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("360p", callback_data=f"dl:360:{dl_id}"),
+             InlineKeyboardButton("720p", callback_data=f"dl:720:{dl_id}"),
+             InlineKeyboardButton("1080p", callback_data=f"dl:1080:{dl_id}")],
+            [InlineKeyboardButton("Otomatis", callback_data=f"dl:auto:{dl_id}"),
+             InlineKeyboardButton("MP3 Audio", callback_data=f"dl:mp3:{dl_id}")],
+        ])
         await msg.reply_text(
-            "Kirim link video (YouTube, TikTok, Instagram, Facebook, atau X).\n"
-            "Ketik /help untuk daftar lengkap."
+            f"Pilih kualitas untuk video ini:\n{host}",
+            reply_markup=kb,
         )
         return
-    if not is_supported(url):
-        await msg.reply_text(
-            "Link itu belum didukung. Yang didukung: YouTube, TikTok, "
-            "Instagram, Facebook, X."
-        )
+    if is_group:
+        if not mentioned:
+            return
+        if not clean_text:
+            await msg.reply_text(
+                "Halo! Saya bot downloader video. Kirim link video di grup ini "
+                "atau di chat pribadi, lalu pilih kualitasnya. Ketik /start untuk menu."
+            )
+            return
+        await _ai_answer(msg, clean_text)
         return
-    if _quota_left(msg.from_user.id) <= 0:
-        await msg.reply_text(
-            f"Kuota gratis kamu hari ini habis ({FREE_DAILY_LIMIT} unduhan/hari).\n"
-            "Beli Unlimited di /start, atau coba lagi besok (reset 00:00 WIB)."
-        )
-        return
-    dl_id = secrets.token_hex(4)
-    _prune_pending_dl()
-    _PENDING_DL[dl_id] = {
-        "url": url,
-        "chat_id": msg.chat_id,
-        "user_id": msg.from_user.id,
-        "ts": time.monotonic(),
-    }
-    host = urlparse(url).netloc
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("360p", callback_data=f"dl:360:{dl_id}"),
-         InlineKeyboardButton("720p", callback_data=f"dl:720:{dl_id}"),
-         InlineKeyboardButton("1080p", callback_data=f"dl:1080:{dl_id}")],
-        [InlineKeyboardButton("Otomatis", callback_data=f"dl:auto:{dl_id}"),
-         InlineKeyboardButton("MP3 Audio", callback_data=f"dl:mp3:{dl_id}")],
-    ])
-    await msg.reply_text(
-        f"Pilih kualitas untuk video ini:\n{host}",
-        reply_markup=kb,
-    )
+    await _ai_answer(msg, msg.text)
 
 
 # ---------------------------------------------------------------- pilihan kualitas
