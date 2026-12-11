@@ -15,7 +15,9 @@ Didukung:
 
 1. Cari bot di Telegram, tekan `/start`.
 2. Menu muncul: Cara Pakai, Platform, Sisa Kuota, Beli Unlimited.
-3. Kirim link video. Tunggu bot mengunduh lalu mengirim videonya.
+3. Kirim link video, lalu pilih kualitas: 360p, 720p, 1080p,
+   Otomatis, atau MP3 (audio saja). Bot mengunduh sesuai pilihan
+   lalu mengirim hasilnya.
 
 ## Kuota gratis & Unlimited
 
@@ -84,6 +86,9 @@ Data kuota, unlimited, token, dan pembayaran tersimpan di
 
 - **Batas kirim bot Telegram 50 MB.** Video di atas itu tidak bisa
   dikirim bot, walau berhasil diunduh. Bot akan memberi tahu.
+  Khusus 1080p, video panjang hampir pasti melebihi batas — pilih
+  720p / 360p / Otomatis untuk video panjang.
+- Kualitas Otomatis = kualitas terbaik sampai 720p.
 - **Instagram / Facebook kadang butuh login.** Untuk video yang minta
   login, taruh file `cookies.txt` (ekspor dari browser) di folder bot,
   lalu restart service. Tanpa cookies, video publik umumnya tetap bisa.

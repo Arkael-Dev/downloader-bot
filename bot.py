@@ -23,6 +23,7 @@ import secrets
 import shutil
 import string
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -113,7 +114,8 @@ HELP_TEXT = (
     f"Batas ukuran video: {MAX_FILE_MB} MB (batas kirim bot Telegram 50 MB).\n"
     "Kalau video terlalu besar, coba link lain yang lebih pendek.\n\n"
     f"Gratis {FREE_DAILY_LIMIT} unduhan per hari (reset 00:00 WIB).\n"
-    "Mau unlimited? Tekan Beli Unlimited di /start."
+    "Mau unlimited? Tekan Beli Unlimited di /start.\n\n"
+    "Tiap link bisa dipilih kualitasnya: 360p, 720p, 1080p, Otomatis, atau MP3 (audio saja)."
 )
 
 PLATFORM_TEXT = (
@@ -269,30 +271,51 @@ def is_supported(url: str) -> bool:
     return any(h in host for h in SUPPORTED_HOSTS)
 
 
-def _ydl_opts(out_dir: Path) -> dict:
-    opts = {
-        "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-        "outtmpl": str(out_dir / "%(title).60s-%(id)s.%(ext)s"),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "merge_output_format": "mp4",
-        "max_filesize": MAX_BYTES,
-        "socket_timeout": 30,
-        "retries": 3,
-        "fragment_retries": 3,
-        "concurrent_fragment_downloads": 4,
-        "postprocessors": [
-            {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
-        ],
-    }
+def _ydl_opts(out_dir: Path, quality: str = "auto") -> dict:
+    if quality == "mp3":
+        opts = {
+            "format": "bestaudio/best",
+            "outtmpl": str(out_dir / "%(title).60s-%(id)s.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "max_filesize": MAX_BYTES,
+            "socket_timeout": 30,
+            "retries": 3,
+            "fragment_retries": 3,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                },
+            ],
+        }
+    else:
+        height = {"360": 360, "720": 720, "1080": 1080, "auto": 720}.get(quality, 720)
+        opts = {
+            "format": f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/best",
+            "outtmpl": str(out_dir / "%(title).60s-%(id)s.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "merge_output_format": "mp4",
+            "max_filesize": MAX_BYTES,
+            "socket_timeout": 30,
+            "retries": 3,
+            "fragment_retries": 3,
+            "concurrent_fragment_downloads": 4,
+            "postprocessors": [
+                {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
+            ],
+        }
     cookies = BASE_DIR / "cookies.txt"
     if cookies.exists():
         opts["cookiefile"] = str(cookies)
     return opts
 
 
-def download_video(url: str) -> tuple[Path, dict]:
+def download_video(url: str, quality: str = "auto") -> tuple[Path, dict]:
     """Unduh satu video. Jalankan di thread terpisah.
 
     Kembalikan (path file, info yt-dlp). Folder temp dibuat di dalam
@@ -301,7 +324,7 @@ def download_video(url: str) -> tuple[Path, dict]:
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="dl-", dir=DOWNLOAD_DIR))
     try:
-        with yt_dlp.YoutubeDL(_ydl_opts(tmp)) as ydl:
+        with yt_dlp.YoutubeDL(_ydl_opts(tmp, quality)) as ydl:
             info = ydl.extract_info(url, download=True)
         files = [p for p in tmp.iterdir() if p.is_file()]
         if not files:
@@ -594,6 +617,7 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not _is_dev(user.id):
         await query.answer("Khusus Dev.", show_alert=True)
         return
+    await query.answer()
     parts = (query.data or "").split(":", 2)
     decision = parts[1] if len(parts) > 1 else ""
     pay_id = parts[2] if len(parts) > 2 else ""
@@ -601,7 +625,6 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     _save_data()
     base_caption = query.message.caption or ""
     if pay is None:
-        await query.answer("Pembayaran ini sudah diproses.")
         try:
             await query.edit_message_caption(caption=base_caption + "\n\n(Sudah diproses.)")
         except Exception:
@@ -630,7 +653,6 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             chat_id=buyer,
             text="Pembayaran ditolak admin. Kalau sudah bayar, hubungi admin.",
         )
-    await query.answer()
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -656,18 +678,78 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "Beli Unlimited di /start, atau coba lagi besok (reset 00:00 WIB)."
         )
         return
-    async with _chat_lock(msg.chat_id):
-        await _process(update, url)
+    dl_id = secrets.token_hex(4)
+    _prune_pending_dl()
+    _PENDING_DL[dl_id] = {
+        "url": url,
+        "chat_id": msg.chat_id,
+        "user_id": msg.from_user.id,
+        "ts": time.monotonic(),
+    }
+    host = urlparse(url).netloc
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("360p", callback_data=f"dl:360:{dl_id}"),
+         InlineKeyboardButton("720p", callback_data=f"dl:720:{dl_id}"),
+         InlineKeyboardButton("1080p", callback_data=f"dl:1080:{dl_id}")],
+        [InlineKeyboardButton("Otomatis", callback_data=f"dl:auto:{dl_id}"),
+         InlineKeyboardButton("MP3 Audio", callback_data=f"dl:mp3:{dl_id}")],
+    ])
+    await msg.reply_text(
+        f"Pilih kualitas untuk video ini:\n{host}",
+        reply_markup=kb,
+    )
 
 
-async def _process(update: Update, url: str) -> None:
-    msg = update.message
-    status = await msg.reply_text("Mengunduh video...")
+# ---------------------------------------------------------------- pilihan kualitas
+_QUALITY_LABELS = {
+    "360": "360p",
+    "720": "720p",
+    "1080": "1080p",
+    "auto": "Otomatis",
+    "mp3": "MP3 Audio",
+}
+_PENDING_DL: dict[str, dict] = {}
+_PENDING_DL_TTL = 600  # pilihan kualitas kedaluwarsa setelah 10 menit
+
+
+def _prune_pending_dl() -> None:
+    now = time.monotonic()
+    for dl_id in [k for k, v in _PENDING_DL.items() if now - v["ts"] > _PENDING_DL_TTL]:
+        del _PENDING_DL[dl_id]
+
+
+async def dl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    parts = (query.data or "").split(":", 2)
+    choice = parts[1] if len(parts) > 1 else ""
+    dl_id = parts[2] if len(parts) > 2 else ""
+    pending = _PENDING_DL.get(dl_id)
+    if pending is None or time.monotonic() - pending["ts"] > _PENDING_DL_TTL:
+        _PENDING_DL.pop(dl_id, None)
+        await query.answer("Pilihan sudah kedaluwarsa.", show_alert=True)
+        await query.edit_message_text(
+            "Pilihan sudah kedaluwarsa. Kirim ulang link videonya."
+        )
+        return
+    if pending["user_id"] != query.from_user.id:
+        await query.answer("Pilihan ini bukan untuk kamu.", show_alert=True)
+        return
+    await query.answer()
+    del _PENDING_DL[dl_id]
+    label = _QUALITY_LABELS.get(choice, "Otomatis")
+    await query.edit_message_text(f"Mengunduh video ({label})...")
+    async with _chat_lock(query.message.chat_id):
+        await _process(query.message, pending["url"], choice, status=query.message)
+
+
+async def _process(msg, url: str, quality: str = "auto", status=None) -> None:
+    if status is None:
+        status = await msg.reply_text("Mengunduh video...")
     path = None
     try:
         async with _SEMAPHORE:
             await msg.chat.send_action(ChatAction.UPLOAD_VIDEO)
-            path, info = await asyncio.to_thread(download_video, url)
+            path, info = await asyncio.to_thread(download_video, url, quality)
         size = path.stat().st_size
         if size > TELEGRAM_SEND_LIMIT:
             size_mb = size / (1024 * 1024)
@@ -678,17 +760,30 @@ async def _process(update: Update, url: str) -> None:
             return
         title = (info.get("title") or "Video").strip()
         uploader = (info.get("uploader") or "").strip()
-        caption = title + (f"\n{uploader}" if uploader else "")
-        await status.edit_text("Mengirim video...")
-        await msg.chat.send_action(ChatAction.UPLOAD_VIDEO)
-        with path.open("rb") as f:
-            await msg.reply_video(
-                video=f,
-                caption=caption[:1024],
-                supports_streaming=True,
-                read_timeout=180,
-                write_timeout=180,
-            )
+        await status.edit_text("Mengirim...")
+        if quality == "mp3":
+            duration = info.get("duration")
+            await msg.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+            with path.open("rb") as f:
+                await msg.reply_audio(
+                    audio=f,
+                    title=title[:64],
+                    performer=uploader[:64] or None,
+                    duration=int(duration) if duration else None,
+                    read_timeout=180,
+                    write_timeout=180,
+                )
+        else:
+            caption = title + (f"\n{uploader}" if uploader else "")
+            await msg.chat.send_action(ChatAction.UPLOAD_VIDEO)
+            with path.open("rb") as f:
+                await msg.reply_video(
+                    video=f,
+                    caption=caption[:1024],
+                    supports_streaming=True,
+                    read_timeout=180,
+                    write_timeout=180,
+                )
         await status.delete()
         _record_download(msg.from_user.id)
     except yt_dlp.utils.DownloadError as e:
@@ -697,7 +792,7 @@ async def _process(update: Update, url: str) -> None:
         if "max-filesize" in err or "larger than max" in err:
             text = (
                 f"Video terlalu besar (batas {MAX_FILE_MB} MB). "
-                "Coba link lain yang lebih pendek."
+                "Coba kualitas lebih rendah (360p / Otomatis) atau link lain yang lebih pendek."
             )
         elif "Private" in err or "login required" in err or "cookies" in err.lower():
             text = "Video ini butuh login / privat, tidak bisa diunduh tanpa cookies."
@@ -734,6 +829,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(buy_callback, pattern=r"^buy:"))
     app.add_handler(CallbackQueryHandler(pay_callback, pattern=r"^pay:"))
+    app.add_handler(CallbackQueryHandler(dl_callback, pattern=r"^dl:"))
     app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     log.info(
