@@ -291,10 +291,15 @@ def _ai_chat(messages: list[dict]) -> str | None:
         "max_tokens": AI_MAX_TOKENS,
         "temperature": 0.7,
     }).encode("utf-8")
+    # Cloudflare/server menolak User-Agent default Python-urllib (403),
+    # jadi pakai UA browser agar permintaan tidak ditolak.
     req = urllib.request.Request(
         ARKAEL_AI_URL,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        },
         method="POST",
     )
     if ARKAEL_API_KEY:
