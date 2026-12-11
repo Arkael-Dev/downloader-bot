@@ -33,9 +33,13 @@ Didukung:
 - Dev (ID di `ADMIN_ID`) kuota unlimited dan bisa melihat statistik
   dengan `/stats` atau tombol Status Bot di menu.
 
-Untuk pembayaran QRIS, taruh gambar QR QRIS sebagai `qris.jpg` di
-folder bot (`/opt/downloader-bot/qris.jpg`) lalu restart service.
-Tanpa file itu, menu Beli Unlimited memberi tahu user untuk hubungi admin.
+Untuk pembayaran QRIS, taruh gambar QR QRIS sebagai
+`qris-shopeepay.jpg` dan `qris-gopay.jpg` di folder bot
+(`/opt/downloader-bot/`) lalu restart service. Pembeli memilih
+ShopeePay atau GoPay di menu Beli Unlimited, bayar lewat QR yang
+tampil, lalu kirim screenshot bukti transfer di chat — sama seperti
+di web. Bukti diteruskan ke Dev untuk disetujui. Tanpa file QR itu,
+menu Beli Unlimited memberi tahu user untuk hubungi admin.
 
 ## Pasang di VPS
 
@@ -77,7 +81,9 @@ Salin `.env.example` ke `.env` lalu isi:
 | `DOWNLOAD_DIR` | Folder kerja unduhan sementara | `/tmp/arkael-dl` |
 | `FREE_DAILY_LIMIT` | Unduhan gratis per hari (user biasa) | `5` |
 | `PACKAGES` | Paket Unlimited `hari:harga`, dipisah koma | `1:10000,3:20000,7:35000,14:45000,30:50000` |
-| `QRIS_IMAGE` | Gambar QRIS untuk pembayaran | `qris.jpg` |
+| `QRIS_SHOPEEPAY` | Gambar QRIS ShopeePay | `qris-shopeepay.jpg` |
+| `QRIS_GOPAY` | Gambar QRIS GoPay | `qris-gopay.jpg` |
+| `GEMINI_API_KEY` | Kunci Gemini API untuk balasan AI bot (segera) | (kosong) |
 
 Data kuota, unlimited, token, dan pembayaran tersimpan di
 `data/usage.json` (tidak di-commit).

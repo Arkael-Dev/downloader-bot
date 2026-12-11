@@ -6,5 +6,7 @@ downloads/
 data/
 qris.jpg
 qris.png
+qris-*.jpg
+qris-*.png
 *.log
 cookies.txt

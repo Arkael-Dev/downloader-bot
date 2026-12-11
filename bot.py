@@ -70,10 +70,19 @@ DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", tempfile.gettempdir())) / "ar
 WIB = timezone(timedelta(hours=7))
 DATA_FILE = BASE_DIR / "data" / "usage.json"
 
-_qris_raw = os.environ.get("QRIS_IMAGE", "qris.jpg").strip()
-QRIS_IMAGE = Path(_qris_raw)
-if not QRIS_IMAGE.is_absolute():
-    QRIS_IMAGE = BASE_DIR / QRIS_IMAGE
+def _qris_path(env_name: str, default: str) -> Path:
+    raw = os.environ.get(env_name, default).strip()
+    p = Path(raw)
+    if not p.is_absolute():
+        p = BASE_DIR / p
+    return p
+
+
+QRIS_IMAGES = {
+    "shopeepay": _qris_path("QRIS_SHOPEEPAY", "qris-shopeepay.jpg"),
+    "gopay": _qris_path("QRIS_GOPAY", "qris-gopay.jpg"),
+}
+QRIS_LABELS = {"shopeepay": "ShopeePay", "gopay": "GoPay"}
 
 SUPPORTED_HOSTS = (
     "youtube.com", "youtu.be", "tiktok.com",
@@ -546,23 +555,55 @@ async def buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     _DATA["picks"][str(user.id)] = {"days": days, "amount": amount}
     _save_data()
-    if not QRIS_IMAGE.exists():
+    available = [m for m, p in QRIS_IMAGES.items() if p.exists()]
+    if not available:
         await query.edit_message_text(
             "Pembayaran QRIS belum dipasang admin. Hubungi admin untuk pembayaran.",
             reply_markup=_menu_keyboard(user.id),
         )
         return
+    rows = [
+        [InlineKeyboardButton(f"QRIS {QRIS_LABELS[m]}", callback_data=f"qris:{m}:{days}")]
+        for m in available
+    ]
+    rows.append([InlineKeyboardButton("Kembali", callback_data="menu:main")])
+    await query.edit_message_text(
+        f"Paket dipilih: Unlimited {days} hari ({_rupiah(amount)}).\nPilih pembayaran:",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def qris_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    parts = (query.data or "").split(":", 2)
+    method = parts[1] if len(parts) > 1 else ""
+    try:
+        days = int(parts[2]) if len(parts) > 2 else 0
+    except ValueError:
+        days = 0
+    user = query.from_user
+    img = QRIS_IMAGES.get(method)
+    amount = dict(PACKAGES).get(days)
+    if img is None or not img.exists() or amount is None:
+        await query.edit_message_text(
+            "QRIS ini belum tersedia. Pilih pembayaran lain atau hubungi admin.",
+            reply_markup=_menu_keyboard(user.id),
+        )
+        return
+    _DATA["picks"][str(user.id)] = {"days": days, "amount": amount}
+    _save_data()
     caption = (
-        f"Paket Unlimited {days} hari — {_rupiah(amount)}\n\n"
-        "Bayar sesuai nominal lewat QRIS di atas, "
+        f"Paket Unlimited {days} hari — {_rupiah(amount)}\n"
+        f"Bayar lewat QRIS {QRIS_LABELS[method]} di atas sesuai nominal, "
         "lalu kirim foto bukti pembayaran di chat ini.\n"
         "Setelah dicek admin, akses unlimited langsung aktif."
     )
-    with QRIS_IMAGE.open("rb") as f:
+    with img.open("rb") as f:
         await query.message.reply_photo(photo=f, caption=caption)
     await query.edit_message_text(
-        f"Paket dipilih: Unlimited {days} hari ({_rupiah(amount)}).\n"
-        "Silakan bayar lewat QRIS di atas lalu kirim bukti pembayarannya.",
+        f"Bayar {_rupiah(amount)} lewat QRIS {QRIS_LABELS[method]} di atas, "
+        "lalu kirim bukti pembayarannya di sini.",
         reply_markup=_menu_keyboard(user.id),
     )
 
@@ -828,6 +869,7 @@ def main() -> None:
     app.add_handler(CommandHandler("activate", cmd_activate))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(buy_callback, pattern=r"^buy:"))
+    app.add_handler(CallbackQueryHandler(qris_callback, pattern=r"^qris:"))
     app.add_handler(CallbackQueryHandler(pay_callback, pattern=r"^pay:"))
     app.add_handler(CallbackQueryHandler(dl_callback, pattern=r"^dl:"))
     app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, handle_photo))
