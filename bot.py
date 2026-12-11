@@ -32,7 +32,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -122,51 +122,54 @@ def _keep_message():
         _NO_AUTODELETE.reset(token)
 
 
-def _wrap_send(bot, orig):
-    async def wrapped(*args, **kwargs):
-        msg = await orig(*args, **kwargs)
+def _wrap_send(orig):
+    async def wrapped(self, *args, **kwargs):
+        msg = await orig(self, *args, **kwargs)
         if not _NO_AUTODELETE.get():
             chat_id = getattr(msg, "chat_id", None)
             message_id = getattr(msg, "message_id", None)
             if chat_id and message_id:
-                _schedule_delete(bot, chat_id, message_id)
+                _schedule_delete(self, chat_id, message_id)
         return msg
+    wrapped._arkael_autodelete = True
     return wrapped
 
 
-def _wrap_edit(bot, orig):
-    async def wrapped(*args, **kwargs):
-        result = await orig(*args, **kwargs)
+def _wrap_edit(orig):
+    async def wrapped(self, *args, **kwargs):
+        result = await orig(self, *args, **kwargs)
         if not _NO_AUTODELETE.get():
             if hasattr(result, "message_id"):
-                _schedule_delete(bot, result.chat_id, result.message_id)
+                _schedule_delete(self, result.chat_id, result.message_id)
             elif result is True:
                 chat_id = kwargs.get("chat_id")
                 message_id = kwargs.get("message_id")
                 if chat_id and message_id:
-                    _schedule_delete(bot, chat_id, message_id)
+                    _schedule_delete(self, chat_id, message_id)
         return result
+    wrapped._arkael_autodelete = True
     return wrapped
 
 
 def _install_autodelete(app) -> None:
-    """Bungkus method kirim/edit bot agar pesannya terhapus otomatis.
+    """Bungkus method kirim/edit di level class Bot agar pesannya terhapus otomatis.
 
-    Semua pesan bot (balasan, file, menu yang diedit) ikut jadwal hapus;
-    tiap edit memperbarui timer 5 menit dari edit terakhir.
+    PTB melarang setattr di instance Bot (TelegramObject.__setattr__),
+    jadi patch dilakukan di class telegram.Bot. Semua pesan bot (balasan,
+    file, menu yang diedit) ikut jadwal hapus; tiap edit memperbarui
+    timer 5 menit dari edit terakhir.
     Pesan pembayaran/pemberian dikecualikan lewat _keep_message().
     """
-    bot = app.bot
     if AUTO_DELETE_SECONDS <= 0:
         return
     for name in ("send_message", "send_photo", "send_document", "send_video", "send_audio"):
-        orig = getattr(bot, name, None)
-        if orig is not None:
-            setattr(bot, name, _wrap_send(bot, orig))
+        orig = getattr(Bot, name, None)
+        if orig is not None and not getattr(orig, "_arkael_autodelete", False):
+            setattr(Bot, name, _wrap_send(orig))
     for name in ("edit_message_text", "edit_message_caption"):
-        orig = getattr(bot, name, None)
-        if orig is not None:
-            setattr(bot, name, _wrap_edit(bot, orig))
+        orig = getattr(Bot, name, None)
+        if orig is not None and not getattr(orig, "_arkael_autodelete", False):
+            setattr(Bot, name, _wrap_edit(orig))
 
 
 async def _error_handler(update, context) -> None:

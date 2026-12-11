@@ -175,6 +175,7 @@ telegram = types.ModuleType("telegram")
 telegram.InlineKeyboardButton = FakeButton
 telegram.InlineKeyboardMarkup = FakeMarkup
 telegram.Update = FakeUpdate
+telegram.Bot = _RichFakeBot
 sys.modules["telegram"] = telegram
 
 telegram_constants = types.ModuleType("telegram.constants")
