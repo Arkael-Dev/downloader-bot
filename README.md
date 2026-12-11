@@ -107,6 +107,7 @@ Salin `.env.example` ke `.env` lalu isi:
 | `MAX_CONCURRENT` | Berapa unduhan jalan bersamaan | `3` |
 | `DOWNLOAD_DIR` | Folder kerja unduhan sementara | `/tmp/arkael-dl` |
 | `FREE_DAILY_LIMIT` | Unduhan gratis per hari (user biasa) | `5` |
+| `AUTO_DELETE_MINUTES` | Pesan bot terhapus otomatis setelah sekian menit (`0` = mati) | `5` |
 | `PACKAGES` | Paket Unlimited `hari:harga`, dipisah koma | `1:10000,3:20000,7:35000,14:45000,30:50000` |
 | `QRIS_SHOPEEPAY` | Gambar QRIS ShopeePay | `qris-shopeepay.jpg` |
 | `QRIS_GOPAY` | Gambar QRIS GoPay | `qris-gopay.jpg` |
@@ -124,6 +125,11 @@ Data kuota, unlimited, token, dan pembayaran tersimpan di
   Khusus 1080p, video panjang hampir pasti melebihi batas — pilih
   720p / 360p / Otomatis untuk video panjang.
 - Kualitas Otomatis = kualitas terbaik sampai 720p.
+- **Hapus otomatis.** Pesan bot terhapus sendiri setelah 5 menit
+  (`AUTO_DELETE_MINUTES`, `0` = mati) supaya chat tidak penuh — simpan
+  dulu video/keybox yang dikirim sebelum hilang. Pesan pembayaran
+  (foto QRIS, bukti bayar ke Dev, hasil setuju/tolak, notifikasi `/give`)
+  tidak ikut terhapus.
 - **Instagram / Facebook kadang butuh login.** Untuk video yang minta
   login, taruh file `cookies.txt` (ekspor dari browser) di folder bot,
   lalu restart service. Tanpa cookies, video publik umumnya tetap bisa.

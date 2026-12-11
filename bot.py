@@ -15,6 +15,8 @@ atau isi file .env (lihat .env.example) lalu:
     python3 bot.py
 """
 import asyncio
+import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -32,6 +34,7 @@ from urllib.parse import urlparse
 import yt_dlp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -70,6 +73,112 @@ DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", tempfile.gettempdir())) / "ar
 
 WIB = timezone(timedelta(hours=7))
 DATA_FILE = BASE_DIR / "data" / "usage.json"
+
+# Pesan bot terhapus otomatis setelah ini (menit) agar chat tidak penuh.
+# 0 = mati. Diatur lewat env AUTO_DELETE_MINUTES.
+AUTO_DELETE_MINUTES = int(os.environ.get("AUTO_DELETE_MINUTES", "5"))
+AUTO_DELETE_SECONDS = max(0, AUTO_DELETE_MINUTES * 60)
+
+# ---------------------------------------------------------------- hapus otomatis pesan bot
+_DELETE_TASKS: dict[tuple[int, int], tuple[object, asyncio.Task]] = {}
+_NO_AUTODELETE = contextvars.ContextVar("no_autodelete", default=False)
+
+
+async def _delete_message_later(bot, chat_id, message_id, delay, token):
+    try:
+        await asyncio.sleep(delay)
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+    finally:
+        cur = _DELETE_TASKS.get((chat_id, message_id))
+        if cur is not None and cur[0] is token:
+            _DELETE_TASKS.pop((chat_id, message_id), None)
+
+
+def _schedule_delete(bot, chat_id, message_id, delay=AUTO_DELETE_SECONDS):
+    """Jadwalkan hapus pesan bot (timer diperbarui tiap pesan diedit)."""
+    if delay <= 0 or not chat_id or not message_id:
+        return
+    old = _DELETE_TASKS.pop((chat_id, message_id), None)
+    if old is not None:
+        old[1].cancel()
+    token = object()
+    task = asyncio.create_task(
+        _delete_message_later(bot, chat_id, message_id, delay, token)
+    )
+    _DELETE_TASKS[(chat_id, message_id)] = (token, task)
+
+
+@contextlib.contextmanager
+def _keep_message():
+    """Kirim pesan tanpa hapus otomatis (untuk pesan pembayaran/pemberian)."""
+    token = _NO_AUTODELETE.set(True)
+    try:
+        yield
+    finally:
+        _NO_AUTODELETE.reset(token)
+
+
+def _wrap_send(bot, orig):
+    async def wrapped(*args, **kwargs):
+        msg = await orig(*args, **kwargs)
+        if not _NO_AUTODELETE.get():
+            chat_id = getattr(msg, "chat_id", None)
+            message_id = getattr(msg, "message_id", None)
+            if chat_id and message_id:
+                _schedule_delete(bot, chat_id, message_id)
+        return msg
+    return wrapped
+
+
+def _wrap_edit(bot, orig):
+    async def wrapped(*args, **kwargs):
+        result = await orig(*args, **kwargs)
+        if not _NO_AUTODELETE.get():
+            if hasattr(result, "message_id"):
+                _schedule_delete(bot, result.chat_id, result.message_id)
+            elif result is True:
+                chat_id = kwargs.get("chat_id")
+                message_id = kwargs.get("message_id")
+                if chat_id and message_id:
+                    _schedule_delete(bot, chat_id, message_id)
+        return result
+    return wrapped
+
+
+def _install_autodelete(app) -> None:
+    """Bungkus method kirim/edit bot agar pesannya terhapus otomatis.
+
+    Semua pesan bot (balasan, file, menu yang diedit) ikut jadwal hapus;
+    tiap edit memperbarui timer 5 menit dari edit terakhir.
+    Pesan pembayaran/pemberian dikecualikan lewat _keep_message().
+    """
+    bot = app.bot
+    if AUTO_DELETE_SECONDS <= 0:
+        return
+    for name in ("send_message", "send_photo", "send_document", "send_video", "send_audio"):
+        orig = getattr(bot, name, None)
+        if orig is not None:
+            setattr(bot, name, _wrap_send(bot, orig))
+    for name in ("edit_message_text", "edit_message_caption"):
+        orig = getattr(bot, name, None)
+        if orig is not None:
+            setattr(bot, name, _wrap_edit(bot, orig))
+
+
+async def _error_handler(update, context) -> None:
+    """Abaikan error karena pesan sudah terhapus otomatis (bukan bug)."""
+    err = context.error
+    if isinstance(err, BadRequest):
+        text = str(err).lower()
+        if ("not found" in text or "message to edit" in text
+                or "message to delete" in text or "can't be deleted" in text):
+            log.info("pesan sudah terhapus otomatis, abaikan: %s", err)
+            return
+    log.exception("Error di handler: %s", err)
 
 def _qris_path(env_name: str, default: str) -> Path:
     raw = os.environ.get(env_name, default).strip()
@@ -765,11 +874,13 @@ async def cmd_give(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{expiry.strftime('%d %b %Y %H:%M')} WIB."
     )
     try:
-        await context.bot.send_message(
-            target_id,
-            f"Kamu dapat akses Unlimited gratis {days} hari dari admin, "
-            f"aktif sampai {expiry.strftime('%d %b %Y %H:%M')} WIB. Selamat mengunduh!",
-        )
+        # Notifikasi pemberian tidak ikut hapus otomatis.
+        with _keep_message():
+            await context.bot.send_message(
+                target_id,
+                f"Kamu dapat akses Unlimited gratis {days} hari dari admin, "
+                f"aktif sampai {expiry.strftime('%d %b %Y %H:%M')} WIB. Selamat mengunduh!",
+            )
     except Exception:
         log.exception("gagal kirim notifikasi /give ke %s", target_id)
 
@@ -880,7 +991,9 @@ async def qris_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "Setelah dicek admin, akses unlimited langsung aktif."
     )
     with img.open("rb") as f:
-        await query.message.reply_photo(photo=f, caption=caption)
+        # Foto QRIS tidak ikut hapus otomatis — pembeli butuh waktu bayar.
+        with _keep_message():
+            await query.message.reply_photo(photo=f, caption=caption)
     await query.edit_message_text(
         f"Bayar {_rupiah(amount)} lewat QRIS {QRIS_LABELS[method]} di atas, "
         "lalu kirim bukti pembayarannya di sini.",
@@ -922,12 +1035,14 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         InlineKeyboardButton("Setuju", callback_data=f"pay:ok:{pay_id}"),
         InlineKeyboardButton("Tolak", callback_data=f"pay:no:{pay_id}"),
     ]])
-    await context.bot.send_photo(
-        chat_id=ADMIN_ID,
-        photo=msg.photo[-1].file_id,
-        caption=caption,
-        reply_markup=kb,
-    )
+    # Bukti bayar ke Dev tidak ikut hapus otomatis — Dev bisa menyetujui berjam-jam kemudian.
+    with _keep_message():
+        await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=msg.photo[-1].file_id,
+            caption=caption,
+            reply_markup=kb,
+        )
     await msg.reply_text(
         "Bukti diterima. Menunggu dicek admin, akses aktif setelah disetujui."
     )
@@ -941,41 +1056,44 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await query.answer("Khusus Dev.", show_alert=True)
         return
     await query.answer()
-    parts = (query.data or "").split(":", 2)
-    decision = parts[1] if len(parts) > 1 else ""
-    pay_id = parts[2] if len(parts) > 2 else ""
-    pay = _DATA["payments"].pop(pay_id, None)
-    _save_data()
-    base_caption = query.message.caption or ""
-    if pay is None:
-        try:
-            await query.edit_message_caption(caption=base_caption + "\n\n(Sudah diproses.)")
-        except Exception:
-            pass
-        return
-    buyer = pay["buyer"]
-    if decision == "ok":
-        expiry = _grant_unlimited(buyer, pay["days"])
-        stamp = expiry.strftime("%d %b %Y %H:%M")
-        try:
-            await query.edit_message_caption(
-                caption=base_caption + f"\n\nDisetujui. Unlimited aktif sampai {stamp} WIB."
+    # Seluruh alur persetujuan tidak ikut hapus otomatis: bukti bayar harus
+    # tetap ada untuk Dev, dan hasil (setuju/tolak) harus dibaca pembeli.
+    with _keep_message():
+        parts = (query.data or "").split(":", 2)
+        decision = parts[1] if len(parts) > 1 else ""
+        pay_id = parts[2] if len(parts) > 2 else ""
+        pay = _DATA["payments"].pop(pay_id, None)
+        _save_data()
+        base_caption = query.message.caption or ""
+        if pay is None:
+            try:
+                await query.edit_message_caption(caption=base_caption + "\n\n(Sudah diproses.)")
+            except Exception:
+                pass
+            return
+        buyer = pay["buyer"]
+        if decision == "ok":
+            expiry = _grant_unlimited(buyer, pay["days"])
+            stamp = expiry.strftime("%d %b %Y %H:%M")
+            try:
+                await query.edit_message_caption(
+                    caption=base_caption + f"\n\nDisetujui. Unlimited aktif sampai {stamp} WIB."
+                )
+            except Exception:
+                log.exception("gagal edit caption persetujuan")
+            await context.bot.send_message(
+                chat_id=buyer,
+                text=f"Pembayaran disetujui. Unlimited {pay['days']} hari aktif sampai {stamp} WIB. Selamat mengunduh!",
             )
-        except Exception:
-            log.exception("gagal edit caption persetujuan")
-        await context.bot.send_message(
-            chat_id=buyer,
-            text=f"Pembayaran disetujui. Unlimited {pay['days']} hari aktif sampai {stamp} WIB. Selamat mengunduh!",
-        )
-    else:
-        try:
-            await query.edit_message_caption(caption=base_caption + "\n\nDitolak.")
-        except Exception:
-            log.exception("gagal edit caption penolakan")
-        await context.bot.send_message(
-            chat_id=buyer,
-            text="Pembayaran ditolak admin. Kalau sudah bayar, hubungi admin.",
-        )
+        else:
+            try:
+                await query.edit_message_caption(caption=base_caption + "\n\nDitolak.")
+            except Exception:
+                log.exception("gagal edit caption penolakan")
+            await context.bot.send_message(
+                chat_id=buyer,
+                text="Pembayaran ditolak admin. Kalau sudah bayar, hubungi admin.",
+            )
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1155,6 +1273,8 @@ def main() -> None:
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     _cleanup_stale_downloads()
     app = Application.builder().token(TOKEN).build()
+    _install_autodelete(app)
+    app.add_error_handler(_error_handler)
     app.add_handler(CommandHandler(["start", "bantuan"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("stats", cmd_stats))
