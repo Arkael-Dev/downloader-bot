@@ -108,6 +108,10 @@ Salin `.env.example` ke `.env` lalu isi:
 | `DOWNLOAD_DIR` | Folder kerja unduhan sementara | `/tmp/arkael-dl` |
 | `FREE_DAILY_LIMIT` | Unduhan gratis per hari (user biasa) | `5` |
 | `AUTO_DELETE_MINUTES` | Pesan bot terhapus otomatis setelah sekian menit (`0` = mati) | `5` |
+| `MONITOR_SERVICES` | Service systemd yang dipantau (khusus Dev) | `keyboxer,downloader` |
+| `MONITOR_INTERVAL` | Interval cek monitor VPS (detik) | `300` |
+| `DISK_ALERT_PCT` | Ambang alert disk penuh (%) | `90` |
+| `RAM_ALERT_PCT` | Ambang alert RAM penuh (%) | `90` |
 | `PACKAGES` | Paket Unlimited `hari:harga`, dipisah koma | `1:10000,3:20000,7:35000,14:45000,30:50000` |
 | `QRIS_SHOPEEPAY` | Gambar QRIS ShopeePay | `qris-shopeepay.jpg` |
 | `QRIS_GOPAY` | Gambar QRIS GoPay | `qris-gopay.jpg` |
@@ -130,6 +134,11 @@ Data kuota, unlimited, token, dan pembayaran tersimpan di
   dulu video/keybox yang dikirim sebelum hilang. Pesan pembayaran
   (foto QRIS, bukti bayar ke Dev, hasil setuju/tolak, notifikasi `/give`)
   tidak ikut terhapus.
+- **Monitor VPS (khusus Dev).** Perintah `/vps` (atau tombol Status VPS
+  di menu) menampilkan RAM, CPU load, disk, uptime, dan status service
+  (`MONITOR_SERVICES`). Bot mengecek tiap 5 menit dan mengirim alert ke
+  Dev kalau ada service yang mati, disk/RAM hampir penuh, plus kabar
+  kalau sudah pulih lagi. Alert tidak ikut hapus otomatis.
 - **Instagram / Facebook kadang butuh login.** Untuk video yang minta
   login, taruh file `cookies.txt` (ekspor dari browser) di folder bot,
   lalu restart service. Tanpa cookies, video publik umumnya tetap bisa.

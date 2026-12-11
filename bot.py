@@ -24,6 +24,7 @@ import re
 import secrets
 import shutil
 import string
+import subprocess
 import tempfile
 import time
 import urllib.request
@@ -233,6 +234,16 @@ ARKAEL_AI_MODEL = os.environ.get("ARKAEL_AI_MODEL", "arkael-ai").strip()
 ARKAEL_API_KEY = os.environ.get("ARKAEL_API_KEY", "").strip()
 AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "300"))
 AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
+
+# Monitor VPS (Dev-only) — bot ini jalan di VPS Adi, jadi yang dipantau host lokal.
+MONITOR_SERVICES = [
+    s.strip()
+    for s in os.environ.get("MONITOR_SERVICES", "keyboxer,downloader").split(",")
+    if s.strip()
+]
+MONITOR_INTERVAL = int(os.environ.get("MONITOR_INTERVAL", "300"))
+DISK_ALERT_PCT = int(os.environ.get("DISK_ALERT_PCT", "90"))
+RAM_ALERT_PCT = int(os.environ.get("RAM_ALERT_PCT", "90"))
 
 HELP_TEXT = (
     "Kirim link video, saya unduhkan.\n\n"
@@ -546,6 +557,153 @@ def _cleanup_stale_downloads() -> None:
         log.exception("gagal bersihkan sisa unduhan")
 
 
+# ---------------------------------------------------------------- monitor VPS (Dev-only)
+def _fmt_size(kb: int) -> str:
+    if kb >= 1024 * 1024:
+        return f"{kb / (1024 * 1024):.1f} GB"
+    if kb >= 1024:
+        return f"{kb / 1024:.0f} MB"
+    return f"{kb} KB"
+
+
+def _vps_stats() -> dict:
+    """Statistik host lokal (RAM, load, disk, uptime)."""
+    mem = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split(":")
+            if len(parts) == 2:
+                mem[parts[0].strip()] = parts[1].strip()
+    except Exception:
+        pass
+    try:
+        total_kb = int(mem.get("MemTotal", "0").split()[0])
+        avail_kb = int(mem.get("MemAvailable", "0").split()[0])
+    except Exception:
+        total_kb = avail_kb = 0
+    used_kb = max(0, total_kb - avail_kb)
+    ram_pct = round(used_kb * 100 / total_kb) if total_kb else 0
+    try:
+        load1, load5, load15 = os.getloadavg()
+    except Exception:
+        load1 = load5 = load15 = 0.0
+    try:
+        usage = shutil.disk_usage("/")
+        disk_pct = round(usage.used * 100 / usage.total) if usage.total else 0
+        disk_total, disk_used, disk_free = usage.total, usage.used, usage.free
+    except Exception:
+        disk_pct = 0
+        disk_total = disk_used = disk_free = 0
+    try:
+        uptime_s = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        uptime_s = 0.0
+    return {
+        "ram_total_kb": total_kb,
+        "ram_used_kb": used_kb,
+        "ram_pct": ram_pct,
+        "load1": load1,
+        "load5": load5,
+        "load15": load15,
+        "disk_total": disk_total,
+        "disk_used": disk_used,
+        "disk_free": disk_free,
+        "disk_pct": disk_pct,
+        "uptime_days": int(uptime_s // 86400),
+        "uptime_hours": int((uptime_s % 86400) // 3600),
+    }
+
+
+def _vps_text() -> str:
+    s = _vps_stats()
+    return (
+        "Status VPS (tempat bot jalan)\n\n"
+        f"RAM: {_fmt_size(s['ram_used_kb'])} / {_fmt_size(s['ram_total_kb'])} ({s['ram_pct']}%)\n"
+        f"CPU load: {s['load1']:.2f} / {s['load5']:.2f} / {s['load15']:.2f}\n"
+        f"Disk: {_fmt_size(s['disk_used'] // 1024)} / {_fmt_size(s['disk_total'] // 1024)} "
+        f"({s['disk_pct']}%) — sisa {_fmt_size(s['disk_free'] // 1024)}\n"
+        f"Uptime: {s['uptime_days']} hari {s['uptime_hours']} jam"
+    )
+
+
+def _service_states(services=None) -> dict:
+    """Status tiap service systemd (is-active)."""
+    states = {}
+    for svc in (services if services is not None else MONITOR_SERVICES):
+        try:
+            r = subprocess.run(
+                ["systemctl", "is-active", svc],
+                capture_output=True, text=True, timeout=10,
+            )
+            states[svc] = r.stdout.strip() or "unknown"
+        except Exception:
+            states[svc] = "unknown"
+    return states
+
+
+def _services_text(states=None) -> str:
+    states = states if states is not None else _service_states()
+    lines = ["Service di VPS:"]
+    for svc, state in states.items():
+        emoji = "🟢" if state == "active" else "🔴"
+        lines.append(f"{emoji} {svc}: {state}")
+    return "\n".join(lines)
+
+
+_MONITOR_STATE: dict = {"services": {}, "disk_alert": False, "ram_alert": False}
+
+
+def _monitor_check() -> list[str]:
+    """Satu kali cek; kembalikan daftar alert (kosong bila tidak ada perubahan)."""
+    alerts = []
+    states = _service_states()
+    prev = _MONITOR_STATE.get("services", {})
+    for svc, state in states.items():
+        was = prev.get(svc)
+        if was is None:
+            continue  # pertama kali: catat saja, jangan alert
+        if was == "active" and state != "active":
+            alerts.append(f"Service {svc} MATI ({state}). Cek VPS.")
+        elif was != "active" and state == "active":
+            alerts.append(f"Service {svc} sudah aktif lagi.")
+    _MONITOR_STATE["services"] = states
+    stats = _vps_stats()
+    if stats["disk_pct"] >= DISK_ALERT_PCT and not _MONITOR_STATE.get("disk_alert"):
+        alerts.append(
+            f"Disk VPS hampir penuh: {stats['disk_pct']}% "
+            f"(sisa {_fmt_size(stats['disk_free'] // 1024)})."
+        )
+        _MONITOR_STATE["disk_alert"] = True
+    elif stats["disk_pct"] < DISK_ALERT_PCT and _MONITOR_STATE.get("disk_alert"):
+        alerts.append(f"Disk VPS lega lagi: {stats['disk_pct']}%.")
+        _MONITOR_STATE["disk_alert"] = False
+    if stats["ram_pct"] >= RAM_ALERT_PCT and not _MONITOR_STATE.get("ram_alert"):
+        alerts.append(f"RAM VPS hampir penuh: {stats['ram_pct']}%.")
+        _MONITOR_STATE["ram_alert"] = True
+    elif stats["ram_pct"] < RAM_ALERT_PCT and _MONITOR_STATE.get("ram_alert"):
+        alerts.append(f"RAM VPS lega lagi: {stats['ram_pct']}%.")
+        _MONITOR_STATE["ram_alert"] = False
+    return alerts
+
+
+async def _monitor_loop(app) -> None:
+    """Cek berkala tiap MONITOR_INTERVAL detik; alert ke Dev saat ada perubahan."""
+    await asyncio.sleep(60)  # beri waktu bot start dulu
+    while True:
+        try:
+            for text in await asyncio.to_thread(_monitor_check):
+                # Alert tidak ikut hapus otomatis — Dev harus sempat baca.
+                with _keep_message():
+                    await app.bot.send_message(chat_id=ADMIN_ID, text=text)
+        except Exception:
+            log.exception("monitor VPS gagal")
+        await asyncio.sleep(MONITOR_INTERVAL)
+
+
+async def _post_init(app: Application) -> None:
+    asyncio.create_task(_monitor_loop(app))
+
+
 # ---------------------------------------------------------------- helpers
 def find_url(text: str) -> str | None:
     """Ambil URL pertama dari teks."""
@@ -632,7 +790,8 @@ def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
          InlineKeyboardButton("Beli Unlimited", callback_data="menu:buy")],
     ]
     if _is_dev(user_id):
-        rows.append([InlineKeyboardButton("Status Bot", callback_data="menu:status")])
+        rows.append([InlineKeyboardButton("Status Bot", callback_data="menu:status"),
+                     InlineKeyboardButton("Status VPS", callback_data="menu:vps")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -697,9 +856,19 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/users — daftar pengguna (privat & grup)\n"
             "/give <username/id> <hari> — gratis unlimited untuk user terpilih\n"
             "/gentoken <hari> [jumlah] — buat kode redeem\n"
-            "/activate <user_id> <hari> — aktifkan unlimited langsung"
+            "/activate <user_id> <hari> — aktifkan unlimited langsung\n"
+            "/vps — status VPS (RAM/CPU/disk/service)"
         )
     await msg.reply_text(text)
+
+
+async def cmd_vps(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    await msg.reply_text(_vps_text() + "\n\n" + _services_text())
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -925,6 +1094,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     elif kind == "status" and _is_dev(user.id):
         text = _stats_text()
+    elif kind == "vps" and _is_dev(user.id):
+        text = _vps_text() + "\n\n" + _services_text()
     elif kind == "main":
         text = _start_text(user.id)
     else:
@@ -1275,12 +1446,13 @@ def main() -> None:
         )
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     _cleanup_stale_downloads()
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).post_init(_post_init).build()
     _install_autodelete(app)
     app.add_error_handler(_error_handler)
     app.add_handler(CommandHandler(["start", "bantuan"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("vps", cmd_vps))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("give", cmd_give))
     app.add_handler(CommandHandler("gentoken", cmd_gentoken))
