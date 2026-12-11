@@ -144,7 +144,7 @@ PLATFORM_TEXT = (
     "- Instagram (Reels & postingan)\n"
     "- Facebook (termasuk Reels)\n"
     "- X / Twitter\n\n"
-    f"Maksimal {MAX_FILE_MB} MB per video, kualitas sampai 720p."
+    f"Maksimal {MAX_FILE_MB} MB per video, kualitas sampai 1080p."
 )
 
 logging.basicConfig(
@@ -322,7 +322,8 @@ def _ai_chat(messages: list[dict]) -> str | None:
 
 
 def _mentioned(msg, bot) -> tuple[bool, str]:
-    """Kembalikan (bot disebut?, teks tanpa mention bot)."""
+    """Kembalikan (pesan ditujukan ke bot?, teks tanpa mention bot).
+    Ditujukan ke bot bila pesannya me-mention bot, atau membalas pesan bot."""
     username = (getattr(bot, "username", "") or "").lower()
     bot_id = getattr(bot, "id", None)
     text = msg.text or ""
@@ -333,6 +334,15 @@ def _mentioned(msg, bot) -> tuple[bool, str]:
             if username and mention == f"@{username}":
                 found = True
         elif e.type == "text_mention" and bot_id and getattr(e, "user", None) and e.user.id == bot_id:
+            found = True
+    if not found:
+        replied = getattr(msg, "reply_to_message", None)
+        if (
+            replied is not None
+            and bot_id
+            and getattr(replied, "from_user", None) is not None
+            and replied.from_user.id == bot_id
+        ):
             found = True
     if not found:
         return False, text
