@@ -14,7 +14,26 @@ Didukung:
 ## Cara pakai
 
 1. Cari bot di Telegram, tekan `/start`.
-2. Kirim link video. Tunggu bot mengunduh lalu mengirim videonya.
+2. Menu muncul: Cara Pakai, Platform, Sisa Kuota, Beli Unlimited.
+3. Kirim link video. Tunggu bot mengunduh lalu mengirim videonya.
+
+## Kuota gratis & Unlimited
+
+- User biasa gratis **5 unduhan per hari** (reset 00:00 WIB).
+- **Unlimited** (download tanpa batas kuota harian, berdasarkan hari)
+  bisa didapat tiga cara:
+  1. **Beli lewat bot (QRIS):** menu Beli Unlimited → pilih paket →
+     bayar lewat QRIS → kirim foto bukti pembayaran di chat. Bukti
+     diteruskan ke Dev, Dev tekan Setuju, akses langsung aktif.
+  2. **Tukar kode token:** `/redeem DL-XXXXXX`. Kode dibuat Dev dengan
+     `/gentoken <hari> [jumlah]`, contoh: `/gentoken 30 5`.
+  3. **Diaktifkan langsung Dev:** `/activate <user_id> <hari>`.
+- Dev (ID di `ADMIN_ID`) kuota unlimited dan bisa melihat statistik
+  dengan `/stats` atau tombol Status Bot di menu.
+
+Untuk pembayaran QRIS, taruh gambar QR QRIS sebagai `qris.jpg` di
+folder bot (`/opt/downloader-bot/qris.jpg`) lalu restart service.
+Tanpa file itu, menu Beli Unlimited memberi tahu user untuk hubungi admin.
 
 ## Pasang di VPS
 
@@ -50,9 +69,16 @@ Salin `.env.example` ke `.env` lalu isi:
 | Variabel | Isi | Default |
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Token bot dari @BotFather | (wajib) |
+| `ADMIN_ID` | ID Telegram Dev/admin (angka, dari @userinfobot) | (kosong) |
 | `MAX_FILE_MB` | Batas ukuran video yang diunduh (MB) | `48` |
 | `MAX_CONCURRENT` | Berapa unduhan jalan bersamaan | `3` |
 | `DOWNLOAD_DIR` | Folder kerja unduhan sementara | `/tmp/arkael-dl` |
+| `FREE_DAILY_LIMIT` | Unduhan gratis per hari (user biasa) | `5` |
+| `PACKAGES` | Paket Unlimited `hari:harga`, dipisah koma | `1:10000,3:20000,7:35000,14:45000,30:50000` |
+| `QRIS_IMAGE` | Gambar QRIS untuk pembayaran | `qris.jpg` |
+
+Data kuota, unlimited, token, dan pembayaran tersimpan di
+`data/usage.json` (tidak di-commit).
 
 ## Batasan
 

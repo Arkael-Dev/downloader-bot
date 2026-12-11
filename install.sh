@@ -27,6 +27,11 @@ if [ ! -f "$DIR/.env" ]; then
     grep -v '^TELEGRAM_BOT_TOKEN=' "$DIR/.env" > "$DIR/.env.tmp" && mv "$DIR/.env.tmp" "$DIR/.env"
     printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TOKEN" >> "$DIR/.env"
   fi
+  read -r -p "ID Telegram Dev/admin (angka, kosongkan bila belum ada): " ADMINID
+  if [ -n "$ADMINID" ]; then
+    grep -v '^ADMIN_ID=' "$DIR/.env" > "$DIR/.env.tmp" && mv "$DIR/.env.tmp" "$DIR/.env"
+    printf 'ADMIN_ID=%s\n' "$ADMINID" >> "$DIR/.env"
+  fi
 fi
 
 cp "$DIR/downloader.service" /etc/systemd/system/downloader.service

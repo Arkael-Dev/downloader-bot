@@ -3,5 +3,8 @@ __pycache__/
 *.pyc
 .venv/
 downloads/
+data/
+qris.jpg
+qris.png
 *.log
 cookies.txt

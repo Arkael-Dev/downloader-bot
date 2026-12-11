@@ -5,33 +5,44 @@ Arkael Downloader Bot — bot Telegram untuk mengunduh video.
 Kirim link video dari YouTube, TikTok, Instagram, Facebook, atau X,
 bot akan mengunduhnya lalu mengirim videonya kembali ke chat.
 
+Gratis 5 unduhan/hari (reset 00:00 WIB). Token berbayar memberi akses
+unlimited (berdasarkan hari): beli lewat menu Beli Unlimited (QRIS),
+tukar kode dengan /redeem, atau diaktifkan langsung oleh Dev.
+
 Jalankan:
     TELEGRAM_BOT_TOKEN=xxx python3 bot.py
 atau isi file .env (lihat .env.example) lalu:
     python3 bot.py
 """
 import asyncio
+import json
 import logging
 import os
 import re
+import secrets
 import shutil
+import string
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
 
+BASE_DIR = Path(__file__).resolve().parent
 
-def _load_dotenv(path: Path = Path(".env")) -> None:
+
+def _load_dotenv(path: Path = BASE_DIR / ".env") -> None:
     """Muat .env sederhana (KEY=VALUE), tanpa menimpa environment yang ada."""
     if not path.exists():
         return
@@ -47,11 +58,21 @@ _load_dotenv()
 
 # ---------------------------------------------------------------- config
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0") or 0)
 MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "48"))
 MAX_BYTES = MAX_FILE_MB * 1024 * 1024
 TELEGRAM_SEND_LIMIT = 50 * 1024 * 1024  # batas kirim file Bot API: 50 MB
 MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "3"))
+FREE_DAILY_LIMIT = int(os.environ.get("FREE_DAILY_LIMIT", "5"))
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", tempfile.gettempdir())) / "arkael-dl"
+
+WIB = timezone(timedelta(hours=7))
+DATA_FILE = BASE_DIR / "data" / "usage.json"
+
+_qris_raw = os.environ.get("QRIS_IMAGE", "qris.jpg").strip()
+QRIS_IMAGE = Path(_qris_raw)
+if not QRIS_IMAGE.is_absolute():
+    QRIS_IMAGE = BASE_DIR / QRIS_IMAGE
 
 SUPPORTED_HOSTS = (
     "youtube.com", "youtu.be", "tiktok.com",
@@ -60,6 +81,26 @@ SUPPORTED_HOSTS = (
 )
 
 URL_RE = re.compile(r"https?://[^\s]+")
+
+
+def _parse_packages(raw: str) -> list[tuple[int, int]]:
+    """'7:10000,30:25000' -> [(7, 10000), (30, 25000)]."""
+    out = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        d, a = part.split(":", 1)
+        try:
+            out.append((int(d), int(a)))
+        except ValueError:
+            continue
+    return out or [(1, 10000), (3, 20000), (7, 35000), (14, 45000), (30, 50000)]
+
+
+PACKAGES = _parse_packages(
+    os.environ.get("PACKAGES", "1:10000,3:20000,7:35000,14:45000,30:50000")
+)
 
 HELP_TEXT = (
     "Kirim link video, saya unduhkan.\n\n"
@@ -70,16 +111,150 @@ HELP_TEXT = (
     "- Facebook (termasuk Reels)\n"
     "- X / Twitter\n\n"
     f"Batas ukuran video: {MAX_FILE_MB} MB (batas kirim bot Telegram 50 MB).\n"
-    "Kalau video terlalu besar, coba link lain yang lebih pendek."
+    "Kalau video terlalu besar, coba link lain yang lebih pendek.\n\n"
+    f"Gratis {FREE_DAILY_LIMIT} unduhan per hari (reset 00:00 WIB).\n"
+    "Mau unlimited? Tekan Beli Unlimited di /start."
 )
 
-START_TEXT = "Halo! Saya bot downloader video.\n\n" + HELP_TEXT
+PLATFORM_TEXT = (
+    "Platform yang didukung:\n\n"
+    "- YouTube (termasuk Shorts)\n"
+    "- TikTok\n"
+    "- Instagram (Reels & postingan)\n"
+    "- Facebook (termasuk Reels)\n"
+    "- X / Twitter\n\n"
+    f"Maksimal {MAX_FILE_MB} MB per video, kualitas sampai 720p."
+)
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
 log = logging.getLogger("downloader-bot")
+
+
+# ---------------------------------------------------------------- data (kuota, unlimited, token, pembayaran)
+def _today() -> str:
+    return datetime.now(WIB).strftime("%Y-%m-%d")
+
+
+def _fresh_data() -> dict:
+    return {
+        "date": _today(),
+        "users": {},
+        "total_today": 0,
+        "total_all": 0,
+        "unlimited": {},
+        "tokens": {},
+        "picks": {},
+        "payments": {},
+    }
+
+
+def _load_data() -> dict:
+    try:
+        data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _fresh_data()
+    except Exception:
+        return _fresh_data()
+    base = _fresh_data()
+    base.update(data)
+    if base.get("date") != _today():
+        base["date"] = _today()
+        base["users"] = {}
+        base["total_today"] = 0
+    return base
+
+
+def _save_data() -> None:
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DATA_FILE.write_text(json.dumps(_DATA), encoding="utf-8")
+
+
+def _refresh_data() -> None:
+    global _DATA
+    if _DATA.get("date") != _today():
+        _DATA = _load_data()
+
+
+_DATA = _load_data()
+
+
+def _is_dev(user_id: int) -> bool:
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+def _unlimited_until(user_id: int) -> datetime | None:
+    exp = _DATA["unlimited"].get(str(user_id))
+    if not exp:
+        return None
+    try:
+        dt = datetime.fromisoformat(exp)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=WIB)
+    return dt if dt > datetime.now(WIB) else None
+
+
+def _has_unlimited(user_id: int) -> bool:
+    return _is_dev(user_id) or _unlimited_until(user_id) is not None
+
+
+def _quota_left(user_id: int) -> int:
+    _refresh_data()
+    if _has_unlimited(user_id):
+        return FREE_DAILY_LIMIT
+    used = _DATA["users"].get(str(user_id), 0)
+    return max(0, FREE_DAILY_LIMIT - used)
+
+
+def _record_download(user_id: int) -> None:
+    _refresh_data()
+    key = str(user_id)
+    _DATA["users"][key] = _DATA["users"].get(key, 0) + 1
+    _DATA["total_today"] += 1
+    _DATA["total_all"] += 1
+    _save_data()
+
+
+def _grant_unlimited(user_id: int, days: int) -> datetime:
+    _refresh_data()
+    now = datetime.now(WIB)
+    cur = _unlimited_until(user_id)
+    start = cur if cur and cur > now else now
+    expiry = start + timedelta(days=days)
+    _DATA["unlimited"][str(user_id)] = expiry.isoformat()
+    _save_data()
+    return expiry
+
+
+def _rupiah(amount: int) -> str:
+    return "Rp" + f"{amount:,}".replace(",", ".")
+
+
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _new_token_code() -> str:
+    return "DL-" + "".join(secrets.choice(_CODE_ALPHABET) for _ in range(6))
+
+
+def _cleanup_stale_downloads() -> None:
+    """Hapus sisa folder unduhan dari proses sebelumnya (auto-delete).
+
+    File unduhan tiap download juga langsung dihapus setelah video
+    terkirim (lihat _process), jadi VPS tidak menumpuk file video.
+    """
+    try:
+        DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        for child in DOWNLOAD_DIR.iterdir():
+            if child.is_dir() and child.name.startswith("dl-"):
+                shutil.rmtree(child, ignore_errors=True)
+                log.info("hapus sisa unduhan: %s", child)
+    except Exception:
+        log.exception("gagal bersihkan sisa unduhan")
 
 
 # ---------------------------------------------------------------- helpers
@@ -111,7 +286,7 @@ def _ydl_opts(out_dir: Path) -> dict:
             {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
         ],
     }
-    cookies = Path("cookies.txt")
+    cookies = BASE_DIR / "cookies.txt"
     if cookies.exists():
         opts["cookiefile"] = str(cookies)
     return opts
@@ -138,6 +313,48 @@ def download_video(url: str) -> tuple[Path, dict]:
         raise
 
 
+# ---------------------------------------------------------------- menu
+def _menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("Cara Pakai", callback_data="menu:help"),
+         InlineKeyboardButton("Platform", callback_data="menu:platforms")],
+        [InlineKeyboardButton("Sisa Kuota", callback_data="menu:quota"),
+         InlineKeyboardButton("Beli Unlimited", callback_data="menu:buy")],
+    ]
+    if _is_dev(user_id):
+        rows.append([InlineKeyboardButton("Status Bot", callback_data="menu:status")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _start_text(user_id: int) -> str:
+    text = "Halo! Saya bot downloader video.\n\n" + HELP_TEXT
+    if _is_dev(user_id):
+        text += "\n\nKamu login sebagai Dev (kuota unlimited)."
+    else:
+        until = _unlimited_until(user_id)
+        if until:
+            text += "\n\nUnlimited aktif sampai " + until.strftime("%d %b %Y %H:%M") + " WIB."
+        else:
+            text += f"\n\nSisa kuota gratis hari ini: {_quota_left(user_id)}/{FREE_DAILY_LIMIT}."
+    return text
+
+
+def _stats_text() -> str:
+    _refresh_data()
+    active_unlimited = sum(
+        1 for u in _DATA["unlimited"] if _unlimited_until(int(u))
+    )
+    return (
+        "Status bot\n\n"
+        f"Tanggal: {_today()} (WIB)\n"
+        f"Unduhan hari ini: {_DATA['total_today']}\n"
+        f"Total unduhan: {_DATA['total_all']}\n"
+        f"User aktif hari ini: {len(_DATA['users'])}\n"
+        f"Unlimited aktif: {active_unlimited}\n"
+        f"Kuota gratis: {FREE_DAILY_LIMIT}/hari"
+    )
+
+
 # ---------------------------------------------------------------- handlers
 _SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT)
 _LOCKS: dict[int, asyncio.Lock] = {}
@@ -151,11 +368,269 @@ def _chat_lock(chat_id: int) -> asyncio.Lock:
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(START_TEXT)
+    msg = update.message
+    await msg.reply_text(
+        _start_text(msg.from_user.id), reply_markup=_menu_keyboard(msg.from_user.id)
+    )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(HELP_TEXT)
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    await msg.reply_text(_stats_text())
+
+
+async def cmd_gentoken(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    args = context.args
+    try:
+        days = int(args[0]) if args else 0
+        count = int(args[1]) if len(args) > 1 else 1
+    except ValueError:
+        days, count = 0, 1
+    if days <= 0 or count <= 0 or count > 20:
+        await msg.reply_text(
+            "Pakai: /gentoken <hari> [jumlah]\nContoh: /gentoken 30 5"
+        )
+        return
+    codes = []
+    for _ in range(count):
+        code = _new_token_code()
+        while code in _DATA["tokens"]:
+            code = _new_token_code()
+        _DATA["tokens"][code] = {"days": days, "used_by": None}
+        codes.append(code)
+    _save_data()
+    await msg.reply_text(
+        f"Token Unlimited {days} hari ({count}):\n```\n"
+        + "\n".join(codes)
+        + "\n```",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    args = context.args
+    if not args:
+        await msg.reply_text("Pakai: /redeem <kode>\nContoh: /redeem DL-ABC123")
+        return
+    code = args[0].strip().upper()
+    tok = _DATA["tokens"].get(code)
+    if tok is None:
+        await msg.reply_text("Kode tidak ditemukan. Cek lagi kodenya.")
+        return
+    if tok.get("used_by"):
+        await msg.reply_text("Kode ini sudah dipakai.")
+        return
+    expiry = _grant_unlimited(msg.from_user.id, tok["days"])
+    tok["used_by"] = msg.from_user.id
+    _save_data()
+    await msg.reply_text(
+        f"Kode diterima. Unlimited {tok['days']} hari aktif sampai "
+        f"{expiry.strftime('%d %b %Y %H:%M')} WIB."
+    )
+
+
+async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    args = context.args
+    try:
+        target = int(args[0])
+        days = int(args[1])
+    except (IndexError, ValueError):
+        await msg.reply_text(
+            "Pakai: /activate <user_id> <hari>\nContoh: /activate 123456789 30"
+        )
+        return
+    if days <= 0:
+        await msg.reply_text("Hari harus lebih dari 0.")
+        return
+    expiry = _grant_unlimited(target, days)
+    await msg.reply_text(
+        f"Unlimited {days} hari aktif untuk {target} sampai "
+        f"{expiry.strftime('%d %b %Y %H:%M')} WIB."
+    )
+
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    kind = (query.data or "").split(":", 1)[1] if ":" in (query.data or "") else ""
+    if kind == "help":
+        text = HELP_TEXT
+    elif kind == "platforms":
+        text = PLATFORM_TEXT
+    elif kind == "quota":
+        if _is_dev(user.id):
+            text = "Kamu Dev — kuota unlimited."
+        elif _unlimited_until(user.id):
+            text = (
+                "Unlimited aktif sampai "
+                + _unlimited_until(user.id).strftime("%d %b %Y %H:%M")
+                + " WIB."
+            )
+        else:
+            text = (
+                f"Sisa kuota gratis hari ini: {_quota_left(user.id)}/{FREE_DAILY_LIMIT}.\n"
+                "Reset tiap hari 00:00 WIB."
+            )
+    elif kind == "buy":
+        rows = [
+            [InlineKeyboardButton(f"{d} hari — {_rupiah(a)}", callback_data=f"buy:{d}")]
+            for d, a in PACKAGES
+        ]
+        rows.append([InlineKeyboardButton("Kembali", callback_data="menu:main")])
+        await query.edit_message_text(
+            "Pilih paket Unlimited (akses download tanpa batas kuota harian):",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+    elif kind == "status" and _is_dev(user.id):
+        text = _stats_text()
+    elif kind == "main":
+        text = _start_text(user.id)
+    else:
+        text = HELP_TEXT
+    await query.edit_message_text(text, reply_markup=_menu_keyboard(user.id))
+
+
+async def buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    try:
+        days = int((query.data or "").split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.edit_message_text("Paket tidak tersedia.", reply_markup=_menu_keyboard(user.id))
+        return
+    amount = dict(PACKAGES).get(days)
+    if amount is None:
+        await query.edit_message_text("Paket tidak tersedia.", reply_markup=_menu_keyboard(user.id))
+        return
+    _DATA["picks"][str(user.id)] = {"days": days, "amount": amount}
+    _save_data()
+    if not QRIS_IMAGE.exists():
+        await query.edit_message_text(
+            "Pembayaran QRIS belum dipasang admin. Hubungi admin untuk pembayaran.",
+            reply_markup=_menu_keyboard(user.id),
+        )
+        return
+    caption = (
+        f"Paket Unlimited {days} hari — {_rupiah(amount)}\n\n"
+        "Bayar sesuai nominal lewat QRIS di atas, "
+        "lalu kirim foto bukti pembayaran di chat ini.\n"
+        "Setelah dicek admin, akses unlimited langsung aktif."
+    )
+    with QRIS_IMAGE.open("rb") as f:
+        await query.message.reply_photo(photo=f, caption=caption)
+    await query.edit_message_text(
+        f"Paket dipilih: Unlimited {days} hari ({_rupiah(amount)}).\n"
+        "Silakan bayar lewat QRIS di atas lalu kirim bukti pembayarannya.",
+        reply_markup=_menu_keyboard(user.id),
+    )
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if msg is None or not msg.photo:
+        return
+    user = msg.from_user
+    pick = _DATA["picks"].get(str(user.id))
+    if not pick:
+        await msg.reply_text(
+            "Untuk kirim bukti pembayaran, pilih dulu paket di menu "
+            "Beli Unlimited (/start)."
+        )
+        return
+    if ADMIN_ID == 0:
+        await msg.reply_text("Admin belum dipasang. Coba lagi nanti.")
+        return
+    pay_id = secrets.token_hex(4)
+    _DATA["payments"][pay_id] = {
+        "buyer": user.id,
+        "days": pick["days"],
+        "amount": pick["amount"],
+    }
+    del _DATA["picks"][str(user.id)]
+    _save_data()
+    name = user.full_name or str(user.id)
+    caption = (
+        f"Bukti bayar dari {name} (ID {user.id})\n"
+        f"Paket: Unlimited {pick['days']} hari — {_rupiah(pick['amount'])}\n"
+        "Setujui untuk mengaktifkan unlimited."
+    )
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Setuju", callback_data=f"pay:ok:{pay_id}"),
+        InlineKeyboardButton("Tolak", callback_data=f"pay:no:{pay_id}"),
+    ]])
+    await context.bot.send_photo(
+        chat_id=ADMIN_ID,
+        photo=msg.photo[-1].file_id,
+        caption=caption,
+        reply_markup=kb,
+    )
+    await msg.reply_text(
+        "Bukti diterima. Menunggu dicek admin, akses aktif setelah disetujui."
+    )
+
+
+async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = query.from_user
+    if not _is_dev(user.id):
+        await query.answer("Khusus Dev.", show_alert=True)
+        return
+    parts = (query.data or "").split(":", 2)
+    decision = parts[1] if len(parts) > 1 else ""
+    pay_id = parts[2] if len(parts) > 2 else ""
+    pay = _DATA["payments"].pop(pay_id, None)
+    _save_data()
+    base_caption = query.message.caption or ""
+    if pay is None:
+        await query.answer("Pembayaran ini sudah diproses.")
+        try:
+            await query.edit_message_caption(caption=base_caption + "\n\n(Sudah diproses.)")
+        except Exception:
+            pass
+        return
+    buyer = pay["buyer"]
+    if decision == "ok":
+        expiry = _grant_unlimited(buyer, pay["days"])
+        stamp = expiry.strftime("%d %b %Y %H:%M")
+        try:
+            await query.edit_message_caption(
+                caption=base_caption + f"\n\nDisetujui. Unlimited aktif sampai {stamp} WIB."
+            )
+        except Exception:
+            log.exception("gagal edit caption persetujuan")
+        await context.bot.send_message(
+            chat_id=buyer,
+            text=f"Pembayaran disetujui. Unlimited {pay['days']} hari aktif sampai {stamp} WIB. Selamat mengunduh!",
+        )
+    else:
+        try:
+            await query.edit_message_caption(caption=base_caption + "\n\nDitolak.")
+        except Exception:
+            log.exception("gagal edit caption penolakan")
+        await context.bot.send_message(
+            chat_id=buyer,
+            text="Pembayaran ditolak admin. Kalau sudah bayar, hubungi admin.",
+        )
+    await query.answer()
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -173,6 +648,12 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text(
             "Link itu belum didukung. Yang didukung: YouTube, TikTok, "
             "Instagram, Facebook, X."
+        )
+        return
+    if _quota_left(msg.from_user.id) <= 0:
+        await msg.reply_text(
+            f"Kuota gratis kamu hari ini habis ({FREE_DAILY_LIMIT} unduhan/hari).\n"
+            "Beli Unlimited di /start, atau coba lagi besok (reset 00:00 WIB)."
         )
         return
     async with _chat_lock(msg.chat_id):
@@ -209,6 +690,7 @@ async def _process(update: Update, url: str) -> None:
                 write_timeout=180,
             )
         await status.delete()
+        _record_download(msg.from_user.id)
     except yt_dlp.utils.DownloadError as e:
         log.warning("download gagal %s: %s", url, e)
         err = str(e)
@@ -241,12 +723,22 @@ def main() -> None:
             "(lihat .env.example)."
         )
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_downloads()
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler(["start", "bantuan"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("gentoken", cmd_gentoken))
+    app.add_handler(CommandHandler("redeem", cmd_redeem))
+    app.add_handler(CommandHandler("activate", cmd_activate))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
+    app.add_handler(CallbackQueryHandler(buy_callback, pattern=r"^buy:"))
+    app.add_handler(CallbackQueryHandler(pay_callback, pattern=r"^pay:"))
+    app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     log.info(
-        "Bot jalan. Batas file %d MB, konkurensi %d.", MAX_FILE_MB, MAX_CONCURRENT
+        "Bot jalan. Batas file %d MB, konkurensi %d, gratis %d/hari.",
+        MAX_FILE_MB, MAX_CONCURRENT, FREE_DAILY_LIMIT,
     )
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
