@@ -169,6 +169,8 @@ def _fresh_data() -> dict:
         "tokens": {},
         "picks": {},
         "payments": {},
+        "profiles": {},
+        "groups": {},
     }
 
 
@@ -249,6 +251,55 @@ def _grant_unlimited(user_id: int, days: int) -> datetime:
     _DATA["unlimited"][str(user_id)] = expiry.isoformat()
     _save_data()
     return expiry
+
+
+def _track_user(user, chat=None) -> None:
+    """Catat identitas pengguna (dan grup) untuk daftar /users khusus Dev."""
+    if user is None:
+        return
+    _refresh_data()
+    key = str(user.id)
+    prof = _DATA["profiles"].get(key) or {}
+    prof["name"] = (getattr(user, "first_name", "") or "")[:64]
+    prof["username"] = (getattr(user, "username", "") or "")[:64]
+    prof["last"] = _today()
+    if chat is not None:
+        if chat.type == "private":
+            prof["private"] = True
+        else:
+            groups = prof.get("groups") or []
+            if chat.id not in groups:
+                groups.append(chat.id)
+            prof["groups"] = groups
+            title = (getattr(chat, "title", "") or "")[:64]
+            if title:
+                _DATA["groups"][str(chat.id)] = {"title": title, "last": _today()}
+    _DATA["profiles"][key] = prof
+    _save_data()
+
+
+def _display_name(user_id: int) -> str:
+    prof = _DATA.get("profiles", {}).get(str(user_id), {})
+    name = prof.get("name") or ""
+    uname = prof.get("username")
+    if uname:
+        return f"{name} (@{uname})" if name else f"@{uname}"
+    return name or str(user_id)
+
+
+def _resolve_user(who: str) -> tuple[int | None, str]:
+    """Cari user dari ID angka atau username. Kembalikan (id, label)."""
+    who = (who or "").strip()
+    if not who:
+        return None, ""
+    if who.lstrip("-").isdigit():
+        uid = int(who)
+        return uid, _display_name(uid)
+    uname = who.lstrip("@").lower()
+    for uid, prof in _DATA.get("profiles", {}).items():
+        if (prof.get("username") or "").lower() == uname:
+            return int(uid), _display_name(int(uid))
+    return None, ""
 
 
 def _rupiah(amount: int) -> str:
@@ -498,6 +549,7 @@ def _stats_text() -> str:
         f"Total unduhan: {_DATA['total_all']}\n"
         f"User aktif hari ini: {len(_DATA['users'])}\n"
         f"Unlimited aktif: {active_unlimited}\n"
+        f"Pengguna tercatat: {len(_DATA.get('profiles', {}))} ({len(_DATA.get('groups', {}))} grup)\n"
         f"Kuota gratis: {FREE_DAILY_LIMIT}/hari"
     )
 
@@ -516,17 +568,31 @@ def _chat_lock(chat_id: int) -> asyncio.Lock:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
+    _track_user(msg.from_user, msg.chat)
     await msg.reply_text(
         _start_text(msg.from_user.id), reply_markup=_menu_keyboard(msg.from_user.id)
     )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(HELP_TEXT)
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    text = HELP_TEXT
+    if _is_dev(msg.from_user.id):
+        text += (
+            "\n\nPerintah Dev:\n"
+            "/stats — status bot\n"
+            "/users — daftar pengguna (privat & grup)\n"
+            "/give <username/id> <hari> — gratis unlimited untuk user terpilih\n"
+            "/gentoken <hari> [jumlah] — buat kode redeem\n"
+            "/activate <user_id> <hari> — aktifkan unlimited langsung"
+        )
+    await msg.reply_text(text)
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
+    _track_user(msg.from_user, msg.chat)
     if not _is_dev(msg.from_user.id):
         await msg.reply_text("Perintah ini khusus Dev.")
         return
@@ -535,6 +601,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_gentoken(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
+    _track_user(msg.from_user, msg.chat)
     if not _is_dev(msg.from_user.id):
         await msg.reply_text("Perintah ini khusus Dev.")
         return
@@ -567,6 +634,7 @@ async def cmd_gentoken(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def cmd_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
+    _track_user(msg.from_user, msg.chat)
     args = context.args
     if not args:
         await msg.reply_text("Pakai: /redeem <kode>\nContoh: /redeem DL-ABC123")
@@ -590,6 +658,7 @@ async def cmd_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
+    _track_user(msg.from_user, msg.chat)
     if not _is_dev(msg.from_user.id):
         await msg.reply_text("Perintah ini khusus Dev.")
         return
@@ -612,10 +681,104 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    _refresh_data()
+    profiles = _DATA.get("profiles", {})
+    if not profiles:
+        await msg.reply_text(
+            "Belum ada pengguna tercatat. Pengguna tercatat setelah mereka chat atau download."
+        )
+        return
+    lines = [f"Pengguna bot ({len(profiles)}):"]
+    shown = 0
+    for uid, prof in sorted(
+        profiles.items(), key=lambda kv: kv[1].get("last", ""), reverse=True
+    ):
+        if shown >= 25:
+            break
+        name = prof.get("name") or "-"
+        uname = f"@{prof['username']}" if prof.get("username") else ""
+        where = "privat" if prof.get("private") else ""
+        if prof.get("groups"):
+            where += (" + " if where else "") + f"{len(prof['groups'])} grup"
+        until = _unlimited_until(int(uid))
+        if until:
+            status = "Unlimited s/d " + until.strftime("%d %b %Y")
+        else:
+            status = f"unduh hari ini {_DATA['users'].get(uid, 0)}/{FREE_DAILY_LIMIT}"
+        lines.append(f"- {name} {uname} (ID {uid}) — {where or '-'} — {status}")
+        shown += 1
+    if len(profiles) > shown:
+        lines.append(f"...dan {len(profiles) - shown} pengguna lain.")
+    groups = _DATA.get("groups", {})
+    if groups:
+        lines.append("")
+        lines.append(f"Grup ({len(groups)}):")
+        for gid, g in list(groups.items())[:10]:
+            lines.append(f"- {g.get('title') or '-'} (ID {gid})")
+    await msg.reply_text("\n".join(lines))
+
+
+async def cmd_give(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    _track_user(msg.from_user, msg.chat)
+    if not _is_dev(msg.from_user.id):
+        await msg.reply_text("Perintah ini khusus Dev.")
+        return
+    args = context.args
+    target_id = None
+    target_label = ""
+    days = 0
+    replied = getattr(msg, "reply_to_message", None)
+    if replied is not None and getattr(replied, "from_user", None) is not None:
+        target_id = replied.from_user.id
+        target_label = _display_name(target_id)
+        try:
+            days = int(args[0]) if args else 0
+        except ValueError:
+            days = 0
+    else:
+        who = args[0] if args else ""
+        try:
+            days = int(args[1]) if len(args) > 1 else 0
+        except ValueError:
+            days = 0
+        if who:
+            target_id, target_label = _resolve_user(who)
+    if not target_id or days <= 0 or days > 3650:
+        await msg.reply_text(
+            "Pakai: /give <username/id> <hari> atau balas pesan user dengan /give <hari>\n"
+            "Contoh: /give @nanda 365\n"
+            "Hari bebas 1-3650. Kalau username tidak ketemu, minta user kirim /start dulu, "
+            "atau pakai ID Telegram-nya (lihat /users)."
+        )
+        return
+    expiry = _grant_unlimited(target_id, days)
+    label = target_label or _display_name(target_id)
+    await msg.reply_text(
+        f"Unlimited gratis {days} hari aktif untuk {label} sampai "
+        f"{expiry.strftime('%d %b %Y %H:%M')} WIB."
+    )
+    try:
+        await context.bot.send_message(
+            target_id,
+            f"Kamu dapat akses Unlimited gratis {days} hari dari admin, "
+            f"aktif sampai {expiry.strftime('%d %b %Y %H:%M')} WIB. Selamat mengunduh!",
+        )
+    except Exception:
+        log.exception("gagal kirim notifikasi /give ke %s", target_id)
+
+
 async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
     user = query.from_user
+    _track_user(user, query.message.chat if query.message else None)
     kind = (query.data or "").split(":", 1)[1] if ":" in (query.data or "") else ""
     if kind == "help":
         text = HELP_TEXT
@@ -659,6 +822,7 @@ async def buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     query = update.callback_query
     await query.answer()
     user = query.from_user
+    _track_user(user, query.message.chat if query.message else None)
     try:
         days = int((query.data or "").split(":", 1)[1])
     except (IndexError, ValueError):
@@ -691,6 +855,7 @@ async def buy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def qris_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    _track_user(query.from_user, query.message.chat if query.message else None)
     parts = (query.data or "").split(":", 2)
     method = parts[1] if len(parts) > 1 else ""
     try:
@@ -728,6 +893,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if msg is None or not msg.photo:
         return
     user = msg.from_user
+    _track_user(user, msg.chat)
     pick = _DATA["picks"].get(str(user.id))
     if not pick:
         await msg.reply_text(
@@ -770,6 +936,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     user = query.from_user
+    _track_user(user, query.message.chat if query.message else None)
     if not _is_dev(user.id):
         await query.answer("Khusus Dev.", show_alert=True)
         return
@@ -815,6 +982,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     msg = update.message
     if msg is None or not msg.text:
         return
+    _track_user(msg.from_user, msg.chat)
     is_group = msg.chat.type in ("group", "supergroup")
     url = find_url(msg.text)
     mentioned, clean_text = _mentioned(msg, context.bot)
@@ -886,6 +1054,7 @@ def _prune_pending_dl() -> None:
 
 async def dl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    _track_user(query.from_user, query.message.chat if query.message else None)
     parts = (query.data or "").split(":", 2)
     choice = parts[1] if len(parts) > 1 else ""
     dl_id = parts[2] if len(parts) > 2 else ""
@@ -989,6 +1158,8 @@ def main() -> None:
     app.add_handler(CommandHandler(["start", "bantuan"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("give", cmd_give))
     app.add_handler(CommandHandler("gentoken", cmd_gentoken))
     app.add_handler(CommandHandler("redeem", cmd_redeem))
     app.add_handler(CommandHandler("activate", cmd_activate))

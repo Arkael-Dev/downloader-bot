@@ -41,8 +41,22 @@ Didukung:
   2. **Tukar kode token:** `/redeem DL-XXXXXX`. Kode dibuat Dev dengan
      `/gentoken <hari> [jumlah]`, contoh: `/gentoken 30 5`.
   3. **Diaktifkan langsung Dev:** `/activate <user_id> <hari>`.
+  4. **Gratis untuk user terpilih:** `/give <username/id> <hari>` — Dev
+     memberi unlimited gratis ke user tertentu (mis. keluarga), hari
+     bebas 1-3650. Bisa juga dengan membalas pesan user itu di grup
+     lalu `/give <hari>`. User yang diberi langsung dapat DM pemberitahuan.
 - Dev (ID di `ADMIN_ID`) kuota unlimited dan bisa melihat statistik
-  dengan `/stats` atau tombol Status Bot di menu.
+  dengan `/stats` atau tombol Status Bot di menu. Daftar pengguna
+  (privat & grup) khusus Dev: `/users` — nama, username, ID, tempat
+  (privat/grup), dan status unlimited. Pengguna tercatat setelah
+  mereka chat atau download dengan bot.
+
+## Perintah Dev
+
+Semua khusus Dev (di chat privat Dev): `/stats`, `/users`,
+`/give <username/id> <hari>`, `/gentoken <hari> [jumlah]`,
+`/activate <user_id> <hari>`. Daftar lengkap juga muncul di `/help`
+saat Dev yang membukanya.
 
 Untuk pembayaran QRIS, taruh gambar QR QRIS sebagai
 `qris-shopeepay.jpg` dan `qris-gopay.jpg` di folder bot
