@@ -1,0 +1,16 @@
+[Unit]
+Description=Arkael Telegram Video Downloader Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/downloader-bot
+EnvironmentFile=/opt/downloader-bot/.env
+ExecStart=/opt/downloader-bot/.venv/bin/python /opt/downloader-bot/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
