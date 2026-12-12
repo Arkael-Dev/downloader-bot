@@ -109,6 +109,8 @@ Salin `.env.example` ke `.env` lalu isi:
 | `FREE_DAILY_LIMIT` | Unduhan gratis per hari (user biasa) | `5` |
 | `AUTO_DELETE_MINUTES` | Pesan bot terhapus otomatis setelah sekian menit (`0` = mati) | `5` |
 | `MONITOR_SERVICES` | Service systemd yang dipantau (khusus Dev) | `keyboxer,downloader` |
+| `MONITOR_WEBSITES` | Website yang dipantau (khusus Dev), dipisah koma | `https://arkaelcliper.us.ci/,https://arkaelai.us.ci/` |
+| `WEBSITE_TIMEOUT` | Timeout cek website (detik) | `15` |
 | `MONITOR_INTERVAL` | Interval cek monitor VPS (detik) | `300` |
 | `DISK_ALERT_PCT` | Ambang alert disk penuh (%) | `90` |
 | `RAM_ALERT_PCT` | Ambang alert RAM penuh (%) | `90` |
@@ -135,10 +137,12 @@ Data kuota, unlimited, token, dan pembayaran tersimpan di
   (foto QRIS, bukti bayar ke Dev, hasil setuju/tolak, notifikasi `/give`)
   tidak ikut terhapus.
 - **Monitor VPS (khusus Dev).** Perintah `/vps` (atau tombol Status VPS
-  di menu) menampilkan RAM, CPU load, disk, uptime, dan status service
-  (`MONITOR_SERVICES`). Bot mengecek tiap 5 menit dan mengirim alert ke
-  Dev kalau ada service yang mati, disk/RAM hampir penuh, plus kabar
-  kalau sudah pulih lagi. Alert tidak ikut hapus otomatis.
+  di menu) menampilkan RAM, CPU load, disk, uptime, status service
+  (`MONITOR_SERVICES`), dan status website (`MONITOR_WEBSITES`:
+  Arkael Clipper dan Arkael AI). Bot mengecek tiap 5 menit dan mengirim
+  alert ke Dev kalau ada service yang mati, website yang down,
+  disk/RAM hampir penuh, plus kabar kalau sudah pulih lagi. Alert tidak
+  ikut hapus otomatis.
 - **Instagram / Facebook kadang butuh login.** Untuk video yang minta
   login, taruh file `cookies.txt` (ekspor dari browser) di folder bot,
   lalu restart service. Tanpa cookies, video publik umumnya tetap bisa.

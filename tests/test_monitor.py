@@ -3,6 +3,8 @@ import asyncio
 import sys
 import tempfile
 import types
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp(prefix="test_dl_mon_"))
@@ -238,6 +240,39 @@ def _fake_run(cmd, capture_output=None, text=None, timeout=None):
 bot.subprocess.run = _fake_run
 
 
+class _FakeResp:
+    def __init__(self, status=200):
+        self.status = status
+
+    def read(self, n=-1):
+        return b"x"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+_URL_FAKE = {
+    "https://arkaelcliper.us.ci/": 200,
+    "https://arkaelai.us.ci/": 200,
+}
+
+
+def _fake_urlopen(req, timeout=None):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    code = _URL_FAKE.get(url, 200)
+    if code == "error":
+        raise urllib.error.URLError("no route to host")
+    if code != 200:
+        raise urllib.error.HTTPError(url, code, "err", None, None)
+    return _FakeResp(code)
+
+
+bot.urllib.request.urlopen = _fake_urlopen
+
+
 def _stats_low():
     return {
         "ram_total_kb": 4000000, "ram_used_kb": 100000, "ram_pct": 3,
@@ -313,6 +348,36 @@ async def run_tests():
     check("ram penuh alert", len(alerts) == 1 and "RAM" in alerts[0])
     bot._vps_stats = orig_stats
 
+    # --- pantau website ---
+    bot._MONITOR_STATE = {"services": {}, "websites": {},
+                          "disk_alert": False, "ram_alert": False}
+    bot._vps_stats = _stats_low
+    ws = bot._website_states()
+    check("website states up",
+          ws.get("https://arkaelcliper.us.ci/") == "up"
+          and ws.get("https://arkaelai.us.ci/") == "up")
+    wt = bot._websites_text(ws)
+    check("websites text hijau",
+          "🟢 Arkael Clipper: up" in wt and "🟢 Arkael AI: up" in wt)
+    check("cek pertama website tanpa alert", bot._monitor_check() == [])
+    _URL_FAKE["https://arkaelcliper.us.ci/"] = 530
+    alerts = bot._monitor_check()
+    check("website down alert sekali",
+          len(alerts) == 1 and "Arkael Clipper" in alerts[0] and "DOWN" in alerts[0])
+    check("website masih down tanpa alert ulang", bot._monitor_check() == [])
+    wt2 = bot._websites_text()
+    check("websites text merah down", "🔴 Arkael Clipper: down (530)" in wt2)
+    _URL_FAKE["https://arkaelcliper.us.ci/"] = "error"
+    bot._MONITOR_STATE["websites"]["https://arkaelcliper.us.ci/"] = "up"
+    alerts = bot._monitor_check()
+    check("website error jaringan alert",
+          len(alerts) == 1 and "Arkael Clipper" in alerts[0])
+    _URL_FAKE["https://arkaelcliper.us.ci/"] = 200
+    alerts = bot._monitor_check()
+    check("website pulih kabari",
+          len(alerts) == 1 and "hidup lagi" in alerts[0])
+    bot._vps_stats = orig_stats
+
     # --- /vps khusus Dev ---
     m_u = FakeMsg(user, fb, text="/vps")
     await bot.cmd_vps(FakeUpdate(message=m_u), FakeCtx(bot=fb))
@@ -320,7 +385,8 @@ async def run_tests():
     m_d = FakeMsg(dev, fb, text="/vps")
     await bot.cmd_vps(FakeUpdate(message=m_d), FakeCtx(bot=fb))
     check("vps Dev tampilkan status",
-          any("Status VPS" in r and "Service di VPS" in r for r in m_d.replies))
+          any("Status VPS" in r and "Service di VPS" in r and "Website:" in r
+              for r in m_d.replies))
     btns = [b.text for row in bot._menu_keyboard(8575335581).inline_keyboard for b in row]
     check("menu Dev ada Status VPS", "Status VPS" in btns)
     btns_u = [b.text for row in bot._menu_keyboard(444).inline_keyboard for b in row]
@@ -328,7 +394,8 @@ async def run_tests():
     q = FakeQuery("menu:vps", dev, FakeMsg(dev, fb), fb)
     await bot.menu_callback(FakeUpdate(callback_query=q), FakeCtx(bot=fb))
     check("menu vps tampilkan status",
-          any("Status VPS" in e and "Service di VPS" in e for e in q.edits))
+          any("Status VPS" in e and "Service di VPS" in e and "Website:" in e
+              for e in q.edits))
 
 
 asyncio.run(run_tests())

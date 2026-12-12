@@ -244,6 +244,16 @@ MONITOR_SERVICES = [
 MONITOR_INTERVAL = int(os.environ.get("MONITOR_INTERVAL", "300"))
 DISK_ALERT_PCT = int(os.environ.get("DISK_ALERT_PCT", "90"))
 RAM_ALERT_PCT = int(os.environ.get("RAM_ALERT_PCT", "90"))
+# Website yang ikut dipantau (cek HTTP 200 tiap MONITOR_INTERVAL).
+MONITOR_WEBSITES = [
+    u.strip()
+    for u in os.environ.get(
+        "MONITOR_WEBSITES",
+        "https://arkaelcliper.us.ci/,https://arkaelai.us.ci/",
+    ).split(",")
+    if u.strip()
+]
+WEBSITE_TIMEOUT = int(os.environ.get("WEBSITE_TIMEOUT", "15"))
 
 HELP_TEXT = (
     "Kirim link video, saya unduhkan.\n\n"
@@ -650,7 +660,49 @@ def _services_text(states=None) -> str:
     return "\n".join(lines)
 
 
-_MONITOR_STATE: dict = {"services": {}, "disk_alert": False, "ram_alert": False}
+# Cloudflare/server menolak User-Agent default Python-urllib (403),
+# jadi pakai UA browser agar permintaan tidak ditolak.
+_MOZILLA_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+
+def _website_name(url: str) -> str:
+    """Nama pendek untuk URL yang dipantau."""
+    host = urlparse(url).netloc.lower()
+    if "arkaelai" in host:
+        return "Arkael AI"
+    if "arkaelcliper" in host:
+        return "Arkael Clipper"
+    return host or url
+
+
+def _website_states(urls=None) -> dict:
+    """Cek tiap website: 'up' bila HTTP 200, 'down' bila gagal."""
+    states = {}
+    for url in (urls if urls is not None else MONITOR_WEBSITES):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": _MOZILLA_UA}, method="GET"
+            )
+            with urllib.request.urlopen(req, timeout=WEBSITE_TIMEOUT) as resp:
+                resp.read(1)
+                states[url] = "up" if resp.status == 200 else f"down ({resp.status})"
+        except urllib.error.HTTPError as e:
+            states[url] = f"down ({e.code})"
+        except Exception:
+            states[url] = "down"
+    return states
+
+
+def _websites_text(states=None) -> str:
+    states = states if states is not None else _website_states()
+    lines = ["Website:"]
+    for url, state in states.items():
+        emoji = "🟢" if state == "up" else "🔴"
+        lines.append(f"{emoji} {_website_name(url)}: {state}")
+    return "\n".join(lines)
+
+
+_MONITOR_STATE: dict = {"services": {}, "websites": {}, "disk_alert": False, "ram_alert": False}
 
 
 def _monitor_check() -> list[str]:
@@ -667,6 +719,18 @@ def _monitor_check() -> list[str]:
         elif was != "active" and state == "active":
             alerts.append(f"Service {svc} sudah aktif lagi.")
     _MONITOR_STATE["services"] = states
+    web = _website_states()
+    prev_web = _MONITOR_STATE.get("websites", {})
+    for url, state in web.items():
+        name = _website_name(url)
+        was = prev_web.get(url)
+        if was is None:
+            continue  # pertama kali: catat saja, jangan alert
+        if was == "up" and state != "up":
+            alerts.append(f"Website {name} DOWN ({state}). Cek VPS/tunnel.")
+        elif was != "up" and state == "up":
+            alerts.append(f"Website {name} sudah hidup lagi.")
+    _MONITOR_STATE["websites"] = web
     stats = _vps_stats()
     if stats["disk_pct"] >= DISK_ALERT_PCT and not _MONITOR_STATE.get("disk_alert"):
         alerts.append(
@@ -857,7 +921,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/give <username/id> <hari> — gratis unlimited untuk user terpilih\n"
             "/gentoken <hari> [jumlah] — buat kode redeem\n"
             "/activate <user_id> <hari> — aktifkan unlimited langsung\n"
-            "/vps — status VPS (RAM/CPU/disk/service)"
+            "/vps — status VPS (RAM/CPU/disk/service/website)"
         )
     await msg.reply_text(text)
 
@@ -868,7 +932,7 @@ async def cmd_vps(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_dev(msg.from_user.id):
         await msg.reply_text("Perintah ini khusus Dev.")
         return
-    await msg.reply_text(_vps_text() + "\n\n" + _services_text())
+    await msg.reply_text(_vps_text() + "\n\n" + _services_text() + "\n\n" + _websites_text())
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1095,7 +1159,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     elif kind == "status" and _is_dev(user.id):
         text = _stats_text()
     elif kind == "vps" and _is_dev(user.id):
-        text = _vps_text() + "\n\n" + _services_text()
+        text = _vps_text() + "\n\n" + _services_text() + "\n\n" + _websites_text()
     elif kind == "main":
         text = _start_text(user.id)
     else:
