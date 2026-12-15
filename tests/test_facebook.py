@@ -140,6 +140,15 @@ path, info = bot._download_facebook("https://www.facebook.com/reel/42", tmp, "au
 check("fallback m berhasil sesudah www gagal",
       path.name == "v.mp4" and len(calls) == 2)
 
+# impersonate harus ImpersonateTarget, bukan string "chrome"
+# (string memicu AssertionError yt-dlp di journal VPS 15 Des 2026)
+import logging as _logging
+check("httpx log WARNING (token tidak bocor ke journal)",
+      _logging.getLogger("httpx").level == _logging.WARNING)
+_imp = opts.get("impersonate")
+check("impersonate bukan string",
+      _imp is None or not isinstance(_imp, str))
+
 print(f"\nTOTAL {passed}/{passed + failed} lolos")
 
 sys.exit(1 if failed else 0)

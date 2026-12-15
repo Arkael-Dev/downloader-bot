@@ -285,6 +285,10 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("downloader-bot")
+# httpx INFO mencatat URL api.telegram.org/bot<TOKEN>/... utuh ke journal,
+# jadi token bot bocor ke log. Cukup WARNING untuk httpx/httpcore.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 # ---------------------------------------------------------------- data (kuota, unlimited, token, pembayaran)
@@ -885,7 +889,11 @@ def _ydl_opts(out_dir: Path, quality: str = "auto", url: str = "", ua: str = "")
         # membedakan fingerprint TLS client non-browser.
         try:
             import curl_cffi  # noqa: F401
-            opts["impersonate"] = "chrome"
+            # yt-dlp menuntut objek ImpersonateTarget, bukan string:
+            # string "chrome" memicu AssertionError di
+            # _impersonate_target_available (journal 15 Des 2026).
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            opts["impersonate"] = ImpersonateTarget.from_str("chrome")
         except Exception:
             pass
     cookies = BASE_DIR / "cookies.txt"
