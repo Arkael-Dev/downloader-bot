@@ -30,7 +30,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -780,7 +780,58 @@ def is_supported(url: str) -> bool:
     return any(h in host for h in SUPPORTED_HOSTS)
 
 
-def _ydl_opts(out_dir: Path, quality: str = "auto") -> dict:
+_FB_HOSTS = ("facebook.com", "fb.watch", "fb.com")
+
+
+def _is_facebook(url: str) -> bool:
+    host = urlparse(url).netloc.lower()
+    return any(h in host for h in _FB_HOSTS)
+
+
+def _fb_canonical(url: str) -> str:
+    """URL Facebook hasil redirect -> bentuk kanonis yang dikenali extractor
+    yt-dlp: /reel/<id>, /watch/?v=<id>, /<page>/videos/<id>. Tracking dibuang."""
+    u = urlparse(url)
+    path = u.path or ""
+    m = re.search(r"/reel/(\d+)", path)
+    if m:
+        return f"https://www.facebook.com/reel/{m.group(1)}"
+    m = re.search(r"/videos/(\d+)", path)
+    if m:
+        return f"https://www.facebook.com/watch/?v={m.group(1)}"
+    v = (parse_qs(u.query).get("v") or [""])[0]
+    if v.isdigit():
+        return f"https://www.facebook.com/watch/?v={v}"
+    return url
+
+
+def _resolve_facebook_url(url: str) -> str:
+    """facebook.com/share/r/... dan fb.watch/... adalah link pendek: extractor
+    Facebook yt-dlp tidak mengenalinya, jatuh ke generic dan kena login wall
+    ("butuh cookies") walau videonya publik. Ikuti redirect-nya dengan UA
+    browser sampai URL reel/video asli, lalu kanonisasi. Gagal resolve =
+    kembalikan URL asal (perilaku lama)."""
+    u = urlparse(url)
+    if not _is_facebook(url):
+        return url
+    if not ("/share/" in u.path or "fb.watch" in u.netloc.lower()):
+        return _fb_canonical(url)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": _MOZILLA_UA,
+                     "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            final = resp.geturl()
+        return _fb_canonical(final)
+    except Exception:
+        log.warning("resolve link Facebook gagal: %s", url)
+        return url
+
+
+def _ydl_opts(out_dir: Path, quality: str = "auto", url: str = "") -> dict:
     if quality == "mp3":
         opts = {
             "format": "bestaudio/best",
@@ -818,6 +869,11 @@ def _ydl_opts(out_dir: Path, quality: str = "auto") -> dict:
                 {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
             ],
         }
+    if _is_facebook(url):
+        opts["http_headers"] = {
+            "User-Agent": _MOZILLA_UA,
+            "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+        }
     cookies = BASE_DIR / "cookies.txt"
     if cookies.exists():
         opts["cookiefile"] = str(cookies)
@@ -833,7 +889,8 @@ def download_video(url: str, quality: str = "auto") -> tuple[Path, dict]:
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="dl-", dir=DOWNLOAD_DIR))
     try:
-        with yt_dlp.YoutubeDL(_ydl_opts(tmp, quality)) as ydl:
+        url = _resolve_facebook_url(url)
+        with yt_dlp.YoutubeDL(_ydl_opts(tmp, quality, url)) as ydl:
             info = ydl.extract_info(url, download=True)
         files = [p for p in tmp.iterdir() if p.is_file()]
         if not files:
@@ -1496,8 +1553,11 @@ async def _process(msg, url: str, quality: str = "auto", status=None) -> None:
                 f"Video terlalu besar (batas {MAX_FILE_MB} MB). "
                 "Coba kualitas lebih rendah (360p / Otomatis) atau link lain yang lebih pendek."
             )
-        elif "Private" in err or "login required" in err or "cookies" in err.lower():
-            text = "Video ini butuh login / privat, tidak bisa diunduh tanpa cookies."
+        elif "private" in err.lower() or "login required" in err.lower():
+            text = "Video ini privat / butuh login, tidak bisa diunduh."
+        elif "cookies" in err.lower():
+            text = ("Facebook membatasi unduhan link ini. Coba kirim link "
+                    "reel/video langsungnya, bukan link share.")
         else:
             text = (
                 "Gagal mengunduh video ini. Mungkin link sudah dihapus, "
