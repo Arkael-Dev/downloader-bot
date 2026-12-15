@@ -30,7 +30,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import yt_dlp
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -663,6 +663,8 @@ def _services_text(states=None) -> str:
 # Cloudflare/server menolak User-Agent default Python-urllib (403),
 # jadi pakai UA browser agar permintaan tidak ditolak.
 _MOZILLA_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+_MOBILE_UA = ("Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
 
 
 def _website_name(url: str) -> str:
@@ -792,6 +794,10 @@ def _fb_canonical(url: str) -> str:
     """URL Facebook hasil redirect -> bentuk kanonis yang dikenali extractor
     yt-dlp: /reel/<id>, /watch/?v=<id>, /<page>/videos/<id>. Tracking dibuang."""
     u = urlparse(url)
+    if "/login" in (u.path or ""):
+        nxt = (parse_qs(u.query).get("next") or [""])[0]
+        if nxt:
+            return _fb_canonical(unquote(nxt))
     path = u.path or ""
     m = re.search(r"/reel/(\d+)", path)
     if m:
@@ -831,7 +837,7 @@ def _resolve_facebook_url(url: str) -> str:
         return url
 
 
-def _ydl_opts(out_dir: Path, quality: str = "auto", url: str = "") -> dict:
+def _ydl_opts(out_dir: Path, quality: str = "auto", url: str = "", ua: str = "") -> dict:
     if quality == "mp3":
         opts = {
             "format": "bestaudio/best",
@@ -871,13 +877,138 @@ def _ydl_opts(out_dir: Path, quality: str = "auto", url: str = "") -> dict:
         }
     if _is_facebook(url):
         opts["http_headers"] = {
-            "User-Agent": _MOZILLA_UA,
+            "User-Agent": ua or _MOZILLA_UA,
             "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
         }
+        # Impersonate TLS Chrome bila curl_cffi terpasang di VPS (opsional,
+        # tanpa itu yt-dlp tetap jalan jalur biasa). Facebook sering
+        # membedakan fingerprint TLS client non-browser.
+        try:
+            import curl_cffi  # noqa: F401
+            opts["impersonate"] = "chrome"
+        except Exception:
+            pass
     cookies = BASE_DIR / "cookies.txt"
     if cookies.exists():
         opts["cookiefile"] = str(cookies)
     return opts
+
+
+def _fb_video_id(url: str) -> str:
+    u = urlparse(url)
+    m = re.search(r"/(?:reel|videos)/(\d+)", u.path or "")
+    if m:
+        return m.group(1)
+    v = (parse_qs(u.query).get("v") or [""])[0]
+    return v if v.isdigit() else ""
+
+
+def _fb_candidates(url: str) -> list[tuple[str, str, str]]:
+    """Jalur alternatif Facebook sebelum menyerah (tanpa cookies user):
+    (label, url, user-agent). www desktop -> m.facebook UA mobile ->
+    embed plugins/video.php -> mbasic. Graph API butuh token, tidak dipakai."""
+    canon = _fb_canonical(url)
+    vid = _fb_video_id(canon)
+    out = [("www", canon, _MOZILLA_UA)]
+    if vid:
+        out.append(("m", f"https://m.facebook.com/reel/{vid}", _MOBILE_UA))
+        out.append(("embed",
+                    "https://www.facebook.com/plugins/video.php?href="
+                    + quote(canon, safe="") + "&show_text=false",
+                    _MOZILLA_UA))
+        out.append(("mbasic", f"https://mbasic.facebook.com/reel/{vid}",
+                    _MOBILE_UA))
+    seen, uniq = set(), []
+    for item in out:
+        if item[1] not in seen:
+            seen.add(item[1]); uniq.append(item)
+    return uniq
+
+
+_FB_MEDIA_KEYS = ("browser_native_hd_url", "playable_url_quality_hd",
+                  "hd_src", "browser_native_sd_url", "playable_url",
+                  "sd_src")
+
+
+def _fb_media_urls(html: str) -> list[str]:
+    """Ambil URL media langsung dari HTML halaman Facebook (JSON tertanam).
+    Urutan HD dulu. URL di-unescape dari bentuk \u0025/\\/ khas FB."""
+    found = []
+    for key in _FB_MEDIA_KEYS:
+        for m in re.finditer(r'"' + key + r'"\s*:\s*"([^"]+)"', html or ""):
+            u = m.group(1).replace("\\/", "/")
+            try:
+                u = u.encode().decode("unicode_escape")
+            except Exception:
+                pass
+            u = unquote(u)
+            if u.startswith("http") and u not in found:
+                found.append(u)
+    return found
+
+
+def _fb_scrape_download(url: str, tmp: Path) -> tuple[Path, dict]:
+    """Fallback terakhir: baca halaman mbasic/m/www, ambil URL media
+    langsung dari HTML, unduh file-nya. Tanpa cookies."""
+    vid = _fb_video_id(url)
+    pages = []
+    if vid:
+        pages = [f"https://mbasic.facebook.com/reel/{vid}",
+                 f"https://m.facebook.com/reel/{vid}",
+                 f"https://www.facebook.com/reel/{vid}"]
+    last = None
+    for page in pages:
+        try:
+            req = urllib.request.Request(page, headers={
+                "User-Agent": _MOBILE_UA,
+                "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                html = resp.read().decode("utf-8", "ignore")
+            media = _fb_media_urls(html)
+            log.warning("fb scrape %s: %d url media", page, len(media))
+            for media_url in media:
+                req = urllib.request.Request(media_url, headers={
+                    "User-Agent": _MOBILE_UA,
+                    "Referer": "https://www.facebook.com/"})
+                dest = tmp / f"facebook-{vid}.mp4"
+                with urllib.request.urlopen(req, timeout=120) as resp, \
+                        dest.open("wb") as f:
+                    shutil.copyfileobj(resp, f)
+                if dest.stat().st_size > 0:
+                    if dest.stat().st_size > MAX_BYTES:
+                        raise RuntimeError("max-filesize terlampaui")
+                    return dest, {"title": "Video Facebook", "id": vid}
+        except Exception as e:
+            last = e
+            log.warning("fb scrape gagal %s: %s", page, e)
+    raise last or RuntimeError("tidak ada url media facebook")
+
+
+def _download_facebook(url: str, tmp: Path, quality: str) -> tuple[Path, dict]:
+    """Coba semua jalur Facebook berurutan; log error asli tiap jalur ke
+    journal (tidak ditampilkan ke user), baru menyerah dengan error terakhir."""
+    last = None
+    for label, cand, ua in _fb_candidates(url):
+        try:
+            with yt_dlp.YoutubeDL(_ydl_opts(tmp, quality, cand, ua)) as ydl:
+                info = ydl.extract_info(cand, download=True)
+            files = [p for p in tmp.iterdir() if p.is_file()]
+            if not files:
+                raise RuntimeError("tidak ada file hasil unduhan")
+            log.warning("fb jalur %s berhasil: %s", label, cand)
+            return max(files, key=lambda p: p.stat().st_size), info
+        except Exception as e:
+            last = e
+            log.warning("fb jalur %s gagal %s: %s", label, cand, e)
+            for p in tmp.iterdir():
+                if p.is_file():
+                    p.unlink(missing_ok=True)
+    try:
+        return _fb_scrape_download(url, tmp)
+    except Exception as e:
+        log.warning("fb scrape semua gagal %s: %s", url, e)
+        raise last or e
+
 
 
 def download_video(url: str, quality: str = "auto") -> tuple[Path, dict]:
@@ -890,6 +1021,8 @@ def download_video(url: str, quality: str = "auto") -> tuple[Path, dict]:
     tmp = Path(tempfile.mkdtemp(prefix="dl-", dir=DOWNLOAD_DIR))
     try:
         url = _resolve_facebook_url(url)
+        if _is_facebook(url):
+            return _download_facebook(url, tmp, quality)
         with yt_dlp.YoutubeDL(_ydl_opts(tmp, quality, url)) as ydl:
             info = ydl.extract_info(url, download=True)
         files = [p for p in tmp.iterdir() if p.is_file()]

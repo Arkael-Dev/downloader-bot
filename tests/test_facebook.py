@@ -103,5 +103,43 @@ check("opts FB ada UA", "Mozilla" in opts.get("http_headers", {}).get("User-Agen
 opts2 = bot._ydl_opts(Path(tempfile.mkdtemp()), "auto", "https://youtu.be/abc")
 check("opts non-FB tanpa header FB", "http_headers" not in opts2)
 
-print(f"\n{passed}/{passed + failed} lolos")
+
+# --- fallback jalur alternatif ---
+cands = bot._fb_candidates("https://www.facebook.com/reel/42")
+check("kandidat www+m+embed+mbasic",
+      [c[0] for c in cands] == ["www", "m", "embed", "mbasic"])
+check("embed href ter-encode", "plugins/video.php?href=https%3A%2F%2F" in cands[2][1])
+check("m pakai UA mobile", "Mobile" in cands[1][2])
+check("login redirect ke reel",
+      bot._fb_canonical("https://www.facebook.com/login.php?next=%2Freel%2F42%2F")
+      == "https://www.facebook.com/reel/42")
+html = ('{"browser_native_hd_url":"https:\\/\\/video.xx.fbcdn.net\\/hd.mp4?a=1\\u0026b=2",'
+        '"playable_url":"https:\\/\\/video.xx.fbcdn.net\\/sd.mp4"}')
+urls = bot._fb_media_urls(html)
+check("media hd dulu + unescape", urls[0].startswith("https://video.xx.fbcdn.net/hd.mp4"))
+check("media sd ikut", len(urls) == 2)
+
+# rantai fallback: www gagal, m berhasil
+import tempfile as _tf
+from pathlib import Path as _P
+calls = []
+class FakeYDL:
+    def __init__(self, opts): self.opts = opts
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def extract_info(self, url, download=True):
+        calls.append(url)
+        if "m.facebook.com" not in url:
+            raise RuntimeError("cookies required")
+        out = _P(self.opts["outtmpl"].split("%(")[0])
+        (out / "v.mp4").write_bytes(b"x" * 10)
+        return {"title": "t"}
+bot.yt_dlp.YoutubeDL = FakeYDL
+tmp = _P(_tf.mkdtemp())
+path, info = bot._download_facebook("https://www.facebook.com/reel/42", tmp, "auto")
+check("fallback m berhasil sesudah www gagal",
+      path.name == "v.mp4" and len(calls) == 2)
+
+print(f"\nTOTAL {passed}/{passed + failed} lolos")
+
 sys.exit(1 if failed else 0)
