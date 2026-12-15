@@ -1243,6 +1243,17 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = update.message
     if msg is None or not msg.photo:
         return
+    # Di grup jangan ganggu: foto hanya ditanggapi kalau bot ditag di
+    # caption atau foto itu membalas pesan bot. Bukti bayar tetap di
+    # chat pribadi.
+    if msg.chat.type != "private":
+        bot_name = (context.bot.username or "").lower()
+        caption = (msg.caption or "").lower()
+        tagged = bool(bot_name) and ("@" + bot_name) in caption
+        reply = msg.reply_to_message
+        to_bot = bool(reply and reply.from_user and reply.from_user.id == context.bot.id)
+        if not tagged and not to_bot:
+            return
     user = msg.from_user
     _track_user(user, msg.chat)
     pick = _DATA["picks"].get(str(user.id))
